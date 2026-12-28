@@ -69,8 +69,11 @@ class Server(Base):
                 time.sleep(60)
 
     @step("Initialize Bench")
-    def bench_init(self, name, config, registry: dict[str, str]):
-        self.establish_connection_with_registry(max_retries=3, registry=registry)
+    def bench_init(self, name, config, registry: dict[str, str] | None):
+        # No registry: the image was built on this machine (a server in the
+        # customer's own cloud account, which gets no registry login).
+        if registry:
+            self.establish_connection_with_registry(max_retries=3, registry=registry)
         bench_directory = os.path.join(self.benches_directory, name)
         os.mkdir(bench_directory)
         directories = ["logs", "sites", "config"]
@@ -118,7 +121,8 @@ class Server(Base):
         registry,
         mounts=None,
     ):
-        self.docker_login(registry)
+        if registry:
+            self.docker_login(registry)
         self.bench_init(name, bench_config, registry)
         bench = Bench(name, self, mounts=mounts)
         bench.update_config(common_site_config, bench_config)
