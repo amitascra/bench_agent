@@ -3,9 +3,9 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import shlex
 import shutil
-import subprocess
 import tempfile
 import time
 from contextlib import suppress
@@ -20,9 +20,10 @@ from agent.base import AgentException, Base
 from agent.bench import Bench
 from agent.exceptions import BenchNotExistsException, RegistryDownException
 from agent.job import Job, Step, job, step
+from agent.names import check_image, check_name
 from agent.patch_handler import run_patches
 from agent.site import Site
-from agent.utils import get_supervisor_processes_status, is_registry_healthy
+from agent.utils import format_size, get_supervisor_processes_status, is_registry_healthy, to_bytes
 
 
 class Server(Base):
@@ -47,13 +48,13 @@ class Server(Base):
 
     @property
     def press_url(self):
-        return self.config.get("press_url", "http://bench.amitkumar.live")
+        return self.config.get("press_url", "https://worf.cloud")
 
     def docker_login(self, registry):
         url = shlex.quote(registry["url"])
         username = shlex.quote(registry["username"])
-        password = shlex.quote(registry["password"])
-        return self.execute(f"docker login -u {username} -p {password} {url}")
+        # On stdin: an argument can be read by every user of the server
+        return self.execute(f"docker login -u {username} --password-stdin {url}", input=registry["password"])
 
     def establish_connection_with_registry(self, max_retries: int, registry: dict[str, str]):
         """Given the attempt count try and establish connection with the registry else Raise"""
@@ -92,7 +93,7 @@ class Server(Base):
         command = (
             "docker run --rm --net none "
             f"-v {config_directory}:/home/frappe/frappe-bench/configmount "
-            f"{config['docker_image']} cp -LR config/. configmount"
+            f"{shlex.quote(config['docker_image'])} cp -LR config/. configmount"
         )
         self.execute(command, directory=bench_directory)
 
@@ -101,7 +102,7 @@ class Server(Base):
         command = (
             "docker run --rm --net none "
             f"-v {sites_directory}:/home/frappe/frappe-bench/sitesmount "
-            f"{config['docker_image']} cp -LR sites/. sitesmount"
+            f"{shlex.quote(config['docker_image'])} cp -LR sites/. sitesmount"
         )
         return self.execute(command, directory=bench_directory)
 
@@ -121,6 +122,8 @@ class Server(Base):
         registry,
         mounts=None,
     ):
+        check_name(name)
+        check_image(bench_config["docker_image"])
         if registry:
             self.docker_login(registry)
         self.bench_init(name, bench_config, registry)
@@ -146,11 +149,12 @@ class Server(Base):
                 time.sleep(5)
 
     def get_image_size(self, image_tag: str):
+        pattern = shlex.quote(f"^{re.escape(image_tag)} ")
         try:
             return (
                 to_bytes(
                     self.execute(
-                        f'docker image ls --format "{{{{.Tag}}}} {{{{.Size}}}}" | grep -E "^{image_tag} "'
+                        f'docker image ls --format "{{{{.Tag}}}} {{{{.Size}}}}" | grep -E {pattern}'
                     )["output"].split()[-1]
                 )
                 / 1024**3
@@ -205,6 +209,7 @@ class Server(Base):
     @step("Force Remove Zombie Benches")
     def _force_remove_zombie_benches(self, bench_names: list[str]):
         for bench_name in bench_names:
+            check_name(bench_name)
             try:
                 self.execute(f"""docker ps --all --filter "name=^{bench_name}$" | grep {bench_name}""")
             except AgentException:
@@ -221,7 +226,7 @@ class Server(Base):
     def _push_images_to_registry(self, images: list[str], registry_settings: dict[str, str]) -> None:
         self.docker_login(registry_settings)
         for image in images:
-            self.execute(f"docker push {image}")
+            self.execute(f"docker push {shlex.quote(image)}")
 
     @job("Remove Redis Localhost Bind")
     def remove_redis_localhost_bind(self):
@@ -258,7 +263,7 @@ class Server(Base):
     def disable_production_on_bench(self, name: str):
         """In case of corrupted bench / site config don't stall archive"""
         self._check_site_on_bench(name)
-        self.execute(f"docker rm {name} --force")
+        self.execute(f"docker rm {shlex.quote(name)} --force")
 
     @job("Run Benches on Shared FS")
     def change_bench_directory(
@@ -377,6 +382,7 @@ class Server(Base):
 
     @job("Archive Bench", priority="low")
     def archive_bench(self, name):
+        check_name(name)
         bench_directory = os.path.join(self.benches_directory, name)
         if not os.path.exists(bench_directory):
             return
@@ -406,7 +412,7 @@ class Server(Base):
     def remove_benches_without_container(self, benches: list[str]):
         for bench in benches:
             try:
-                self.execute(f"docker ps -a | grep {bench}")
+                self.execute(f"docker ps -a | grep -- {shlex.quote(bench)}")
             except AgentException as e:
                 if e.data.returncode:
                     self.move_to_archived_directory(Bench(bench, self))
@@ -481,7 +487,7 @@ class Server(Base):
         if os.path.exists(assets_directory):
             shutil.rmtree(assets_directory)
 
-        self.execute(f"mv {bench_directory} {self.archived_directory}")
+        self.execute(f"mv {shlex.quote(bench_directory)} {shlex.quote(self.archived_directory)}")
 
     @step("Move Bench to Archived Directory")
     def move_bench_to_archived_directory(self, bench_name):
@@ -681,9 +687,13 @@ class Server(Base):
             shutil.move(destination, archived_site_path)
         shutil.move(site.directory, target.sites_directory)
 
-    def execute(self, command, directory=None, skip_output_log=False, non_zero_throw=True):
+    def execute(self, command, directory=None, input=None, skip_output_log=False, non_zero_throw=True):
         return super().execute(
-            command, directory=directory, skip_output_log=skip_output_log, non_zero_throw=non_zero_throw
+            command,
+            directory=directory,
+            input=input,
+            skip_output_log=skip_output_log,
+            non_zero_throw=non_zero_throw,
         )
 
     @job("Pull Docker Images", priority="high")
@@ -695,7 +705,7 @@ class Server(Base):
         self.docker_login(registry)
 
         for image_tag in image_tags:
-            command = f"docker pull {image_tag}"
+            command = f"docker pull {shlex.quote(image_tag)}"
             self.execute(command, directory=self.directory)
 
     @job("Reload NGINX")
@@ -724,28 +734,6 @@ class Server(Base):
 
     def setup_proxysql(self, password):
         self.update_config({"proxysql_admin_password": password})
-
-    @job("Add Servers to ACL")
-    def add_to_acl(self, secondary_server_private_ip: str) -> None:
-        return self._add_to_acl(secondary_server_private_ip)
-
-    @step("Add Servers to ACL")
-    def _add_to_acl(self, secondary_server_private_ip: str):
-        nfs_handler = NFSHandler(self)
-        return nfs_handler.add_to_acl(
-            secondary_server_private_ip=secondary_server_private_ip,
-        )
-
-    @job("Remove Server from ACL")
-    def remove_from_acl(self, secondary_server_private_ip: str) -> None:
-        return self._remove_from_acl(secondary_server_private_ip)
-
-    @step("Remove Server from ACL")
-    def _remove_from_acl(self, secondary_server_private_ip: str):
-        nfs_handler = NFSHandler(self)
-        return nfs_handler.remove_from_acl(
-            secondary_server_private_ip=secondary_server_private_ip,
-        )
 
     @job("Update NGINX IP access")
     def update_nginx_access(self, ip_accept: list[str], ip_drop: list[str]):
@@ -847,10 +835,10 @@ class Server(Base):
         self.execute("git reset --hard", directory=directory)
         self.execute("git clean -fd", directory=directory)
         if url:
-            self.execute(f"git remote set-url upstream {url}", directory=directory)
+            self.execute(f"git remote set-url upstream {shlex.quote(url)}", directory=directory)
         self.execute("git fetch upstream", directory=directory)
-        self.execute(f"git checkout {branch}", directory=directory)
-        self.execute(f"git merge --ff-only upstream/{branch}", directory=directory)
+        self.execute(f"git checkout {shlex.quote(branch)}", directory=directory)
+        self.execute(f"git merge --ff-only {shlex.quote(f'upstream/{branch}')}", directory=directory)
         self.execute("./env/bin/pip install -e repo", directory=self.directory)
 
         self._generate_redis_config()
@@ -920,51 +908,6 @@ class Server(Base):
 
         if not skip_patches:
             run_patches()
-
-    @staticmethod
-    def run_ncdu_command(path: str, excludes: list | None = None) -> str | None:
-        cmd = ["ncdu", path, "-x", "-o", "/dev/stdout"]
-        if excludes:
-            for item in excludes:
-                cmd.extend(["--exclude", item])
-
-        try:
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            return result.stdout if result.returncode == 0 else None
-        except subprocess.TimeoutExpired:
-            return None
-
-    def get_storage_breakdown(self) -> dict:
-        app_storage_analysis = {}
-        failed_message = "Failed to analyze storage"
-
-        benches_output = self.run_ncdu_command(
-            "/home/frappe/benches/", excludes=["node_modules", "env", "assets"]
-        )
-        docker_output = self.execute("docker system df --format '{{.Size}}'").get("output")
-        total_output = self.execute(
-            f"df -B1 {'/opt/volumes/benches' if os.path.exists('/opt/volumes/benches') else '/'}"
-        ).get("output")
-
-        if total_output:
-            total_data = parse_total_disk_usage_output(total_output)
-            app_storage_analysis["total"] = total_data
-
-        if benches_output:
-            benches_data = analyze_benches_structure(benches_output)
-            if benches_data:
-                app_storage_analysis["benches"] = benches_data
-
-        if docker_output:
-            docker_data = parse_docker_df_output(docker_output)
-            app_storage_analysis["docker"] = docker_data
-
-        return app_storage_analysis or {"error": failed_message}
 
     def get_agent_version(self):
         directory = os.path.join(self.directory, "repo")
@@ -1082,7 +1025,7 @@ class Server(Base):
         status = []
         try:
             try:
-                supervisor = self.execute(f"sudo supervisorctl status {name}")
+                supervisor = self.execute(f"sudo supervisorctl status {shlex.quote(name)}")
             except AgentException as e:
                 supervisor = e.data
 
@@ -1214,7 +1157,7 @@ class Server(Base):
         self.execute("sudo supervisorctl update")
 
     def _get_tree_size(self, path):
-        return self.execute(f"du -sh {path}")["output"].split()[0]
+        return self.execute(f"du -sh {shlex.quote(path)}")["output"].split()[0]
 
     def long_method(
         self,

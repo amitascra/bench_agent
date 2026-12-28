@@ -2,20 +2,16 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from base64 import b64decode
 from functools import wraps
 
-from flask import Flask, Response, jsonify, request
+from flask import Flask, jsonify, request
 from passlib.hash import pbkdf2_sha256 as pbkdf2
-from redis.exceptions import ConnectionError as RedisConnectionError
-from rq.exceptions import NoSuchJobError
-from rq.job import Job as RQJob
 
-from agent.base import AgentException
-from agent.exceptions import BenchNotExistsException, SiteNotExistsException
 from agent.job import Job as AgentJob
-from agent.job import JobModel, connection
+from agent.job import JobModel
+from agent.names import InvalidNameException, check_image, check_name
+from agent.redact import redact_secret_keys
 from agent.server import Server
 from agent.ssh import SSHProxy
 
@@ -35,6 +31,11 @@ SENSITIVE_CONFIG_KEYS = {
 }
 
 
+@application.errorhandler(InvalidNameException)
+def invalid_name(error):
+    return jsonify({"message": str(error)}), 400
+
+
 def validate_bench(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
@@ -42,6 +43,7 @@ def validate_bench(fn):
         if bench:
             Server().get_bench(bench)
         return fn(*args, **kwargs)
+
     return wrapper
 
 
@@ -54,6 +56,7 @@ def validate_bench_and_site(fn):
             bench_obj = Server().get_bench(bench)
             bench_obj.get_site(site)
         return fn(*args, **kwargs)
+
     return wrapper
 
 
@@ -81,6 +84,14 @@ def validate_access_token():
     return response, 401
 
 
+@application.before_request
+def validate_names():
+    """Runs after the token check: every bench and site name in the address"""
+    for key in ("bench", "source", "site"):
+        if key in (request.view_args or {}):
+            check_name(request.view_args[key])
+
+
 @application.route("/authentication", methods=["POST"])
 def reset_authentication_token():
     data = request.json
@@ -95,7 +106,7 @@ def ping():
 
 @application.route("/server")
 def server():
-    return jsonify(Server().config)
+    return jsonify(redact_secret_keys(Server().config))
 
 
 @application.route("/server/status", methods=["POST"])
@@ -157,6 +168,8 @@ def new_bench():
     }
     """
     data = request.json
+    check_name(data["name"])
+    check_image(data["bench_config"]["docker_image"])
     job = Server().new_bench(**data)
     return jsonify({"job": job})
 
@@ -184,6 +197,7 @@ def move_site_to_bench(source, site):
     already existed but had no route, so nothing could reach it.
     """
     data = request.json or {}
+    check_name(data["target"])
     job = Server().move_site_to_bench(
         site,
         source,
@@ -210,6 +224,8 @@ def new_site(bench):
     }
     """
     data = request.json
+    for name in (data["name"], *data["apps"]):
+        check_name(name)
     job = (
         Server()
         .get_bench(bench)

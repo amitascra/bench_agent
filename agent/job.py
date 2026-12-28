@@ -23,6 +23,7 @@ from rq.command import send_stop_job_command
 from rq.job import Job as RQJob
 
 from agent.callbacks import callback
+from agent.redact import redact_call_arguments
 
 if TYPE_CHECKING:
     from agent.base import Base
@@ -127,6 +128,8 @@ class Job(Action):
         self.model.name = name
         self.model.status = "Pending"
         self.model.enqueue = datetime.datetime.now()
+        # The platform reads this data while the job runs, so it must not carry a password
+        args, kwargs = redact_call_arguments(function, args, kwargs)
         self.model.data = json.dumps(
             {
                 "function": function.__func__.__name__,
@@ -148,7 +151,9 @@ class Job(Action):
     def stop(self):
         send_stop_job_command(self.redis, self.job.get_id())
         self.job.refresh()
-        self.model.data = json.dumps(self.job.to_dict(), default=str)
+        # `data` holds the pickled arguments, passwords included
+        job = {key: value for key, value in self.job.to_dict().items() if key != "data"}
+        self.model.data = json.dumps(job, default=str)
         self.model.status = "Failure"
         self.end()
 

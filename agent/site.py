@@ -16,17 +16,24 @@ import requests
 from agent.base import AgentException, Base
 from agent.database import Database
 from agent.job import job, step
+from agent.names import check_name
 from agent.utils import b2mb, compute_file_hash, get_size
 
 if TYPE_CHECKING:
     from agent.bench import Bench
 
 
+def quote_identifier(name: str) -> str:
+    """A table or database name for use inside a query."""
+    return "`" + name.replace("`", "``") + "`"
+
+
 class Site(Base):
     def __init__(self, name: str, bench: Bench):
         super().__init__()
 
-        self.name = name
+        # Code inside the container can make a folder of any name
+        self.name = check_name(name)
         self.bench = bench
         self.directory = os.path.join(self.bench.sites_directory, name)
         self.backup_directory = os.path.join(self.directory, ".migrate")
@@ -53,14 +60,27 @@ class Site(Base):
         self.host = self.config.get("db_host", self.bench.host)
         self.db_port = self.config.get("db_port", self.bench.db_port)
 
+    @property
+    def mysql_login(self) -> str:
+        """The login options for mysql and mysqldump, each one shell word.
+
+        They come from site_config.json, which code inside the container can
+        change, while the command runs on the server itself.
+        """
+        return (
+            f"-h {quote(str(self.host))} -P {quote(str(self.db_port))} "
+            f"-u {quote(str(self.user))} -p{quote(str(self.password))}"
+        )
+
     def bench_execute(self, command, input=None):
-        return self.bench.docker_execute(f"bench --site {self.name} {command}", input=input)
+        return self.bench.docker_execute(f"bench --site {quote(self.name)} {command}", input=input)
 
     def dump(self):
         return {"name": self.name}
 
     @step("Rename Site")
     def rename(self, new_name):
+        check_name(new_name)
         os.rename(self.directory, os.path.join(self.bench.sites_directory, new_name))
         self.name = new_name
 
@@ -117,8 +137,8 @@ class Site(Base):
         public_file = public_file.replace(sites_directory, "/home/frappe/frappe-bench/sites")
         private_file = private_file.replace(sites_directory, "/home/frappe/frappe-bench/sites")
 
-        public_file_option = f"--with-public-files {public_file}" if public_file else ""
-        private_file_option = f"--with-private-files {private_file} " if private_file else ""
+        public_file_option = f"--with-public-files {quote(public_file)}" if public_file else ""
+        private_file_option = f"--with-private-files {quote(private_file)} " if private_file else ""
 
         _, temp_user, temp_password = self.bench.create_mariadb_user(
             self.name, mariadb_root_password, self.database
@@ -131,7 +151,7 @@ class Site(Base):
                 f"--admin-password {quote(admin_password)} "
                 f"{public_file_option} "
                 f"{private_file_option} "
-                f"{database_file}"
+                f"{quote(database_file)}"
             )
         finally:
             self.bench.drop_mariadb_user(self.name, mariadb_root_password, self.database)
@@ -153,7 +173,7 @@ class Site(Base):
                 os.makedirs(dir_path, exist_ok=True)
 
             self.execute(
-                f"tar {'z' if public_file.endswith('.tgz') else ''}xvf {public_file} --strip 2",
+                f"tar {'z' if public_file.endswith('.tgz') else ''}xvf {quote(public_file)} --strip 2",
                 directory=os.path.join(sites_directory, self.name),
             )
 
@@ -165,7 +185,7 @@ class Site(Base):
                 os.makedirs(dir_path, exist_ok=True)
 
             self.execute(
-                f"tar {'z' if private_file.endswith('.tgz') else ''}xvf {private_file} --strip 2",
+                f"tar {'z' if private_file.endswith('.tgz') else ''}xvf {quote(private_file)} --strip 2",
                 directory=os.path.join(sites_directory, self.name),
             )
 
@@ -412,9 +432,9 @@ class Site(Base):
             backup_file_path = os.path.join(self.backup_directory, backup_file)
             output = self.execute(
                 "set -o pipefail && "
-                f"gunzip -c '{backup_file_path}' | "
-                f"mysql -h {self.host} -P {self.db_port} -u {self.user} -p{self.password} "
-                f"{self.database}",
+                f"gunzip -c {quote(backup_file_path)} | "
+                f"mysql {self.mysql_login} "
+                f"{quote(self.database)}",
                 executable="/bin/bash",
             )
             data["tables"][backup_file] = output
@@ -461,13 +481,13 @@ class Site(Base):
     def reset_site_usage(self):
         pattern = f"{self.database}|rate-limit-counter-[0-9]*"
         password = urlparse(self.bench.config.get("redis_cache")).password
-        password_arg = f"-a '{password}'" if password else ""
-        keys_command = f"redis-cli --raw -p 13000 {password_arg} KEYS '{pattern}'"
+        password_arg = f"-a {quote(password)}" if password else ""
+        keys_command = f"redis-cli --raw -p 13000 {password_arg} KEYS {quote(pattern)}"
         keys = self.bench.docker_execute(keys_command)
         data = {"keys": keys, "get": [], "delete": []}
         for key in keys["output"].splitlines():
-            get = self.bench.docker_execute(f"redis-cli -p 13000 {password_arg} GET '{key}'")
-            delete = self.bench.docker_execute(f"redis-cli -p 13000 {password_arg} DEL '{key}'")
+            get = self.bench.docker_execute(f"redis-cli -p 13000 {password_arg} GET {quote(key)}")
+            delete = self.bench.docker_execute(f"redis-cli -p 13000 {password_arg} DEL {quote(key)}")
             data["get"].append(get)
             data["delete"].append(delete)
         return data
@@ -581,9 +601,9 @@ class Site(Base):
             output = self.execute(
                 "set -o pipefail && "
                 "mysqldump --single-transaction --quick --lock-tables=false "
-                f"-h {self.host} -P {self.db_port} -u {self.user} -p{self.password} "
-                f"{self.database} '{table}' "
-                f" | gzip > '{backup_file}'",
+                f"{self.mysql_login} "
+                f"{quote(self.database)} {quote(table)} "
+                f" | gzip > {quote(backup_file)}",
                 executable="/bin/bash",
             )
             data["tables"][table] = output
@@ -667,9 +687,9 @@ class Site(Base):
             if os.path.exists(backup_file):
                 output = self.execute(
                     "set -o pipefail && "
-                    f"gunzip -c '{backup_file}' | "
-                    f"mysql -h {self.host} -P {self.db_port} -u {self.user} -p{self.password} "
-                    f"{self.database}",
+                    f"gunzip -c {quote(backup_file)} | "
+                    f"mysql {self.mysql_login} "
+                    f"{quote(self.database)}",
                     executable="/bin/bash",
                 )
                 data["restored"][table] = output
@@ -682,10 +702,8 @@ class Site(Base):
         new_tables = set(self.tables) - set(self.previous_tables)
         data = {"dropped": {}}
         for table in new_tables:
-            output = self.execute(
-                f"mysql -h {self.host} -P {self.db_port} -u {self.user} -p{self.password} "
-                f"{self.database} -e 'DROP TABLE `{table}`'"
-            )
+            drop_query = f"DROP TABLE {quote_identifier(table)}"
+            output = self.execute(f"mysql {self.mysql_login} {quote(self.database)} -e {quote(drop_query)}")
             data["dropped"][table] = output
         return data
 
@@ -785,14 +803,13 @@ print(">>>" + frappe.session.sid + "<<<")
     @property
     def timezone(self):
         query = (
-            f"select defvalue from {self.database}.tabDefaultValue where"
+            f"select defvalue from {quote_identifier(self.database)}.tabDefaultValue where"
             " defkey = 'time_zone' and parent = '__default'"
         )
         try:
-            timezone = self.execute(
-                f"mysql -h {self.host} -P {self.db_port} -u{self.database} -p{self.password} "
-                f'--connect-timeout 3 -sN -e "{query}"'
-            )["output"].strip()
+            timezone = self.execute(f"mysql {self.mysql_login} --connect-timeout 3 -sN -e {quote(query)}")[
+                "output"
+            ].strip()
         except Exception:
             timezone = ""
         return timezone
@@ -800,8 +817,7 @@ print(">>>" + frappe.session.sid + "<<<")
     @property
     def tables(self):
         return self.execute(
-            "mysql --disable-column-names -B -e 'SHOW TABLES' "
-            f"-h {self.host} -P {self.db_port} -u {self.user} -p{self.password} {self.database}"
+            f"mysql --disable-column-names -B -e 'SHOW TABLES' {self.mysql_login} {quote(self.database)}"
         )["output"].split("\n")
 
     @property
@@ -849,12 +865,9 @@ print(">>>" + frappe.session.sid + "<<<")
         failed_optimizations = []
 
         for table in tables:
-            query = f"OPTIMIZE TABLE `{table}`"
+            query = f"OPTIMIZE TABLE {quote_identifier(table)}"
             try:
-                self.execute(
-                    f"mysql -sN -h {self.host} -P {self.db_port} "
-                    f"-u{self.user} -p{self.password} {self.database} -e '{query}'"
-                )
+                self.execute(f"mysql -sN {self.mysql_login} {quote(self.database)} -e {quote(query)}")
                 optimized_tables.append(table)
             except:  # noqa # pylint: disable=bare-except
                 failed_optimizations.append(table)
@@ -938,8 +951,7 @@ print(">>>" + frappe.session.sid + "<<<")
                 raise Exception("Press Meta is disabled for database size calculation")
 
             query = f'SELECT size FROM press_meta.schema_sizes WHERE `schema` = "{self.database}"'
-            command = f"mysql -sN -h {self.host} -P {self.db_port} \
-                    -u{self.user} -p{self.password} -e '{query}'"
+            command = f"mysql -sN {self.mysql_login} -e {quote(query)}"
             database_size = self.execute(command).get("output")
 
         except Exception:
@@ -953,8 +965,7 @@ print(">>>" + frappe.session.sid + "<<<")
                 f' WHERE `table_schema` = "{self.database}"'
                 " GROUP BY `table_schema`"
             )
-            command = f"mysql -sN -h {self.host} -P {self.db_port} \
-                -u{self.user} -p{self.password} -e '{query}'"
+            command = f"mysql -sN {self.mysql_login} -e {quote(query)}"
             database_size = self.execute(command).get("output")
 
         try:
@@ -967,9 +978,9 @@ print(">>>" + frappe.session.sid + "<<<")
         if not columns:
             columns = []
 
-        command = f"describe-database-table --doctype '{doctype}' "
+        command = f"describe-database-table --doctype {quote(doctype)} "
         for column in columns:
-            command += f"--column {column} "
+            command += f"--column {quote(column)} "
         try:
             output = self.bench_execute(command)["output"]
             return json.loads(output)
@@ -1005,7 +1016,7 @@ print(">>>" + frappe.session.sid + "<<<")
             f' WHERE `table_schema` = "{self.database}"'
             " GROUP BY `table_schema`"
         )
-        command = f"mysql -sN -h {self.host} -P {self.db_port} -u{self.user} -p{self.password} -e '{query}'"
+        command = f"mysql -sN {self.mysql_login} -e {quote(query)}"
         database_size = self.execute(command).get("output")
 
         try:
@@ -1023,9 +1034,7 @@ print(">>>" + frappe.session.sid + "<<<")
                 " AND ((`data_free` / (`data_length` + `index_length`)) > 0.2"
                 " OR `data_free` > 100 * 1024 * 1024)"
             )
-            command = (
-                f"mysql -sN -h {self.host} -P {self.db_port} -u{self.user} -p{self.password} -e '{query}'"
-            )
+            command = f"mysql -sN {self.mysql_login} -e {quote(query)}"
             output = self.execute(command).get("output")
             return [line.split("\t") for line in output.splitlines()]
         except Exception:

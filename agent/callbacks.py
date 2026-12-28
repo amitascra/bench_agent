@@ -1,3 +1,7 @@
+from __future__ import annotations
+
+from contextlib import suppress
+
 import requests
 
 
@@ -11,12 +15,9 @@ def callback(job, connection, result, *args, **kwargs):
     from agent.server import Server
 
     bench_manager_url = Server().press_url
-    try:
+    with suppress(requests.exceptions.RequestException):
         requests.post(
             url=f"{bench_manager_url}/api/method/bench_manager.bench_manager.api.callbacks.callback",
             data={"job_id": job.id},
             timeout=(5, 15),
         )
-    except requests.exceptions.RequestException:
-        # Best-effort - the caller can still poll GET /jobs/<id> if this fails.
-        pass

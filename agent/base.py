@@ -16,6 +16,7 @@ import redis
 
 from agent.exceptions import AgentException
 from agent.job import connection
+from agent.redact import redact_command, redact_text
 from agent.utils import get_execution_result
 
 if TYPE_CHECKING:
@@ -53,7 +54,7 @@ class Base:
         directory = directory or self.directory
         start = datetime.now()
         self.skip_output_log = skip_output_log
-        self.data = get_execution_result(command, directory, start)
+        self.data = get_execution_result(redact_command(command), directory, start)
         self.log()
         output = ""
         try:
@@ -70,7 +71,7 @@ class Base:
             self.data.update(
                 {
                     "status": "Failure",
-                    "traceback": "".join(traceback.format_exc()),
+                    "traceback": redact_text("".join(traceback.format_exc())),
                 }
             )
             raise AgentException(self.data) from e

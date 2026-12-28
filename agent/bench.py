@@ -25,6 +25,7 @@ from agent.app import App
 from agent.base import AgentException, Base
 from agent.exceptions import InvalidSiteConfigException, SiteNotExistsException
 from agent.job import job, step
+from agent.names import check_database_name, check_image, check_name, is_domain, is_host_and_port
 from agent.site import Site
 from agent.utils import download_file, end_execution, get_execution_result, get_size
 
@@ -47,7 +48,7 @@ class Bench(Base):
     def __init__(self, name: str, server: Server, mounts=None):
         super().__init__()
 
-        self.name = name
+        self.name = check_name(name)
         self.server = server
         self.directory = os.path.join(self.server.benches_directory, name)
         self.sites_directory = os.path.join(self.directory, "sites")
@@ -182,13 +183,13 @@ class Bench(Base):
             workdir = os.path.join(workdir, subdir)
 
         if self.bench_config.get("single_container"):
-            command = f"docker exec {as_root} -w {workdir} {interactive} {self.name} {command}"
+            command = f"docker exec {as_root} -w {quote(workdir)} {interactive} {self.name} {command}"
         else:
             service = f"{self.name}_worker_default"
             task = self.execute(f"docker service ps -f desired-state=Running -q --no-trunc {service}")[
                 "output"
             ].split()[0]
-            command = f"docker exec {as_root} -w {workdir} {interactive} {service}.1.{task} {command}"
+            command = f"docker exec {as_root} -w {quote(workdir)} {interactive} {service}.1.{task} {command}"
 
         return self.execute(command, input=input, non_zero_throw=non_zero_throw)
 
@@ -201,7 +202,7 @@ class Bench(Base):
                 f"--mariadb-root-username {temp_user} "
                 f"--mariadb-root-password {temp_password} "
                 f"--admin-password {quote(admin_password)} "
-                f"--db-name {site_database} {name}"
+                f"--db-name {quote(site_database)} {quote(name)}"
             )
         finally:
             self.drop_mariadb_user(name, mariadb_root_password, site_database)
@@ -261,8 +262,14 @@ class Bench(Base):
     def get_random_string(self, length):
         return "".join(choices(string.ascii_letters + string.digits, k=length))
 
+    def _root_query_command(self, mariadb_root_password, query):
+        return (
+            f"mysql -h {quote(str(self.host))} -P {quote(str(self.db_port))} "
+            f"-uroot -p{quote(mariadb_root_password)} -e {quote(query)}"
+        )
+
     def create_mariadb_user(self, site, mariadb_root_password, database=None):
-        database = database or self.get_database_name(site)
+        database = check_database_name(database or self.get_database_name(site))
         user = f"{database}_limited"
         password = self.get_random_string(16)
         queries = [
@@ -274,12 +281,12 @@ class Bench(Base):
             "FLUSH PRIVILEGES",
         ]
         for query in queries:
-            command = f'mysql -h {self.host} -P {self.db_port} -uroot -p{mariadb_root_password} -e "{query}"'
+            command = self._root_query_command(mariadb_root_password, query)
             self.execute(command)
         return database, user, password
 
     def drop_mariadb_user(self, site, mariadb_root_password, database=None):
-        database = database or self.get_database_name(site)
+        database = check_database_name(database or self.get_database_name(site))
         user = f"{database}_limited"
         queries = [
             f"DROP DATABASE IF EXISTS {user}",
@@ -287,7 +294,7 @@ class Bench(Base):
             "FLUSH PRIVILEGES",
         ]
         for query in queries:
-            command = f'mysql -h {self.host} -P {self.db_port} -uroot -p{mariadb_root_password} -e "{query}"'
+            command = self._root_query_command(mariadb_root_password, query)
             self.execute(command)
 
     def fetch_monitor_data(self):
@@ -442,7 +449,7 @@ class Bench(Base):
             return self.docker_execute(
                 f"bench drop-site --no-backup {force_flag} "
                 f"--root-login {temp_user} --root-password {temp_password} "
-                f"--archived-sites-path archived {name}"
+                f"--archived-sites-path archived {quote(name)}"
             )
         finally:
             self.drop_mariadb_user(name, mariadb_root_password, site_database)
@@ -582,9 +589,9 @@ class Bench(Base):
             return self.docker_execute("bench build")
 
         if len(apps) == 1 and not is_inplace:
-            return self.docker_execute(f"bench build --app {apps[0]}")
+            return self.docker_execute(f"bench build --app {quote(apps[0])}")
 
-        return self.docker_execute(f"bench build --apps {','.join(apps)}")
+        return self.docker_execute(f"bench build --apps {quote(','.join(apps))}")
 
     @property
     def apps(self):
@@ -752,9 +759,10 @@ class Bench(Base):
         if setup:
             self.docker_execute("supervisorctl start code-server:")
 
-        self.docker_execute(
-            f"sed -i 's/^password:.*/password: {password}/' /home/frappe/.config/code-server/config.yaml"
-        )
+        # The value goes through sed's replacement text and then YAML
+        value = re.sub(r"([\\/&])", r"\\\1", json.dumps(password))
+        script = quote(f"s/^password:.*/password: {value}/")
+        self.docker_execute(f"sed -i {script} /home/frappe/.config/code-server/config.yaml")
         self.docker_execute("supervisorctl restart code-server:")
 
     @step("Stop Code Server")
@@ -806,7 +814,7 @@ class Bench(Base):
 
                 _create_mounts(host_path)
 
-            mounts_cmd += f" -v {host_path}:{destination_path} "
+            mounts_cmd += f" -v {quote(f'{host_path}:{destination_path}')} "
 
         return mounts_cmd
 
@@ -848,7 +856,7 @@ class Bench(Base):
                 f"-v {self.logs_directory}:{bench_directory}/logs "
                 f"-v {self.config_directory}:{bench_directory}/config "
                 f"{mounts} "
-                f"--name {self.name} {self.bench_config['docker_image']}"
+                f"--name {self.name} {check_image(self.bench_config['docker_image'])}"
             )
         else:
             command = (
@@ -891,13 +899,13 @@ class Bench(Base):
     def _update_runtime_limits(self, memory_high, memory_max, memory_swap, vcpu):
         cmd = f"docker update {self.name}"
         if memory_high:
-            cmd += f" --memory-reservation={memory_high}M"
+            cmd += f" --memory-reservation={quote(str(memory_high))}M"
         if memory_max:
-            cmd += f" --memory={memory_max}M"
+            cmd += f" --memory={quote(str(memory_max))}M"
         if memory_swap:
-            cmd += f" --memory-swap={memory_swap}M"
+            cmd += f" --memory-swap={quote(str(memory_swap))}M"
         if vcpu:
-            cmd += f" --cpus={vcpu}"
+            cmd += f" --cpus={quote(str(vcpu))}"
         return self.execute(cmd)
 
     def _update_database_host(self, db_host: str):
@@ -931,7 +939,7 @@ class Bench(Base):
                 output = self.readable_jde_err(f"Error parsing JSON in {directory}", jde)
                 try:
                     self.execute(
-                        f"echo '{output}';exit {int(validate_configs)}",
+                        f"echo {quote(output)};exit {int(validate_configs)}",
                     )  # exit 1 to make sure the job fails and shows output
                 except AgentException as e:
                     raise InvalidSiteConfigException(e.data, directory) from e
@@ -1049,8 +1057,8 @@ class Bench(Base):
     def run_supervisorctl_command(self, command: str, programs: list[str]):
         target = "all"
         if len(programs) > 0:
-            target = " ".join(programs)
-        self.docker_execute(f"supervisorctl {command} {target}")
+            target = " ".join(quote(program) for program in programs)
+        self.docker_execute(f"supervisorctl {quote(command)} {target}")
 
     @job("Update Bench In Place")
     def update_inplace(
@@ -1123,13 +1131,13 @@ class Bench(Base):
             return []
 
         # Fetch new hash and get changed files
-        exec(f"git fetch --depth 1 {remote} {new_hash}")
-        diff: str = exec(f"git diff --name-only {old_hash} {new_hash}")["output"]
+        exec(f"git fetch --depth 1 {remote} {quote(new_hash)}")
+        diff: str = exec(f"git diff --name-only {quote(old_hash)} {quote(new_hash)}")["output"]
 
         # Ensure repo is not dirty and checkout next_hash
-        exec(f"git reset --hard {old_hash}")
+        exec(f"git reset --hard {quote(old_hash)}")
         exec("git clean -fd")
-        exec(f"git checkout {new_hash}")
+        exec(f"git checkout {quote(new_hash)}")
 
         # Remove remote, url might be private
         exec(f"git remote remove {remote}")
@@ -1143,7 +1151,7 @@ class Bench(Base):
     ):
         app_path = os.path.join("apps", app)
         res = self.docker_execute(
-            f"git remote get-url {remote}",
+            f"git remote get-url {quote(remote)}",
             subdir=app_path,
             non_zero_throw=False,
         )
@@ -1158,7 +1166,7 @@ class Bench(Base):
             )
 
         self.docker_execute(
-            f"git remote add {remote} {url}",
+            f"git remote add {quote(remote)} {quote(url)}",
             subdir=app_path,
         )
 
@@ -1220,7 +1228,7 @@ class Bench(Base):
     @step("Commit Container Changes")
     def commit_container_changes(self, image: str):
         container_id = self.execute(f'docker ps -aqf "name={self.name}"')["output"]
-        res = self.execute(f"docker commit {container_id} {image}")
+        res = self.execute(f"docker commit {container_id} {quote(image)}")
         self._update_config(bench_config={"docker_image": image})
         return res
 
@@ -1411,9 +1419,14 @@ def _inactive_web_sites(bench: Bench):
 def _get_domains(sites: list[Site]):
     domains: dict[str, str] = {}
     for site in sites:
-        for domain in site.config.get("domains", []):
+        for domain in _get_site_domains(site):
             domains[domain] = site.name
     return domains
+
+
+def _get_site_domains(site: Site) -> list[str]:
+    """Code inside the container can write site_config.json, and these go into nginx's config"""
+    return [domain for domain in site.config.get("domains") or [] if is_domain(domain)]
 
 
 def _normalize_cors_origins(origins: str | list[str] | None) -> list[str]:
@@ -1425,7 +1438,7 @@ def _normalize_cors_origins(origins: str | list[str] | None) -> list[str]:
 
     normalized = []
     for origin in origins:
-        if not origin:
+        if not origin or not isinstance(origin, str):
             continue
         origin = origin.strip().strip('"').strip("'").strip()
         if not origin:
@@ -1434,7 +1447,7 @@ def _normalize_cors_origins(origins: str | list[str] | None) -> list[str]:
             normalized.append(origin)
             continue
         parsed = urlparse(origin)
-        if parsed.scheme in ("http", "https") and parsed.netloc:
+        if parsed.scheme in ("http", "https") and is_host_and_port(parsed.netloc):
             normalized.append(f"{parsed.scheme}://{parsed.netloc}")
     return normalized
 
@@ -1458,7 +1471,7 @@ def _get_cors_origins(sites: list[Site], bench_cors: str | list[str] | None = No
         if not origins:
             continue
 
-        hostnames = [site.name, *site.config.get("domains", [])]
+        hostnames = [site.name, *_get_site_domains(site)]
         for hostname in hostnames:
             for origin in origins:
                 if origin == "*":

@@ -4,6 +4,7 @@ import os
 import tempfile
 
 from agent.job import job, step
+from agent.names import check_name
 from agent.server import Server
 
 
@@ -26,6 +27,9 @@ class SSHProxy(Server):
 
     @job("Add User to Proxy")
     def add_user_job(self, name, principal, ssh, certificate):
+        check_name(name)
+        for key in certificate:
+            check_name(key)
         self.add_user(name)
         self.add_certificate(name, certificate)
         self.add_principal(name, principal, ssh)
@@ -62,6 +66,7 @@ class SSHProxy(Server):
 
     @job("Remove User from Proxy")
     def remove_user_job(self, name):
+        check_name(name)
         self.remove_user(name)
         self.remove_principal(name)
 
