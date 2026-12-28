@@ -86,7 +86,7 @@ def config(name, user, workers, job_timeout, proxy_ip=None, sentry_dsn=None, pre
         "workers": workers,
         "gunicorn_workers": 2,
         "web_port": 25052,
-        "press_url": "http://bench.amitkumar.live",
+        "press_url": "https://worf.cloud",
         "db_port": db_port,
         "job_timeout": job_timeout,
     }
@@ -325,14 +325,12 @@ def console(config_path):
     if config_dir:
         try:
             locals()["server"] = Server(config_dir)
-            locals()["Proxy"] = Proxy
             locals()["Bench"] = Bench
             locals()["Site"] = Site
             print(f"""
 In namespace:
 server = agent.server.Server('{config_dir}')
 
-Proxy = agent.proxy.Proxy
 Bench = agent.bench.Bench
 Site = agent.site.Site
 """)
