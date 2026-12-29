@@ -8,6 +8,7 @@ git clone https://github.com/frappe/agent repo
 virtualenv env
 source env/bin/activate
 pip install -e ./repo
+pip install -r repo/dev-requirements.txt
 cp repo/redis.conf .
 cp repo/Procfile .
 ```

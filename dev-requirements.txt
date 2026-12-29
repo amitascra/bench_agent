@@ -3,3 +3,6 @@ black
 testcontainers[mysql]==3.7.1
 cryptography
 sentry-sdk
+# For `honcho start` and `agent console`, see README.md
+honcho
+ipython
