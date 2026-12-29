@@ -10,7 +10,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from agent.base import Base
+from agent.base import AgentException, Base
 from agent.bench import Bench, _get_cors_origins, _get_domains
 from agent.names import InvalidNameException, check_database_name, check_image, check_name
 from agent.server import Server
@@ -121,7 +121,7 @@ class TestQuoting(CommandInjectionTestCase):
 
     def test_database_login_from_the_site_config_is_one_argument(self):
         for value in PAYLOADS:
-            for key in ("db_password", "db_user", "db_host"):
+            for key in ("db_user", "db_host"):
                 with self.subTest(key=key, value=value):
                     site = self._site(**{key: value})
                     self.check(site.get_database_free_size, value)
@@ -134,7 +134,6 @@ class TestQuoting(CommandInjectionTestCase):
                 "apps": lambda v=value: Bench.rebuild.__wrapped__(bench, ["frappe", v]),
                 "remote": lambda v=value: bench.set_git_remote("frappe", v, "inplace"),
                 "image": lambda v=value: Bench.commit_container_changes.__wrapped__(bench, v),
-                "root password": lambda v=value: bench.drop_mariadb_user("site.test", v, "fake_db"),
             }
             for name, call in calls.items():
                 with self.subTest(name=name, value=value), patch.object(Bench, "_update_config"):
@@ -178,6 +177,41 @@ class TestQuoting(CommandInjectionTestCase):
         ((command, stdin),) = calls
         self.assertNotIn("s3cret", command)
         self.assertEqual(stdin, "s3cret")
+
+    def test_database_passwords_reach_mysql_but_no_command(self):
+        """The real commands with a `mysql` that writes down what it was given"""
+        programs = os.path.join(self.root, "bin")
+        os.makedirs(programs)
+        log = os.path.join(self.root, "seen")
+        self._write(
+            os.path.join(programs, "mysql"),
+            "#!/bin/sh\nexec >> " + log + '\necho "argv: $*"\n'
+            'case "$*" in *-e*) ;; *) cat ;; esac\necho\ncat $HOME/.my.cnf\n',
+        )
+        os.chmod(os.path.join(programs, "mysql"), 0o700)
+        bench, site = self._bench(), self._site(db_password="it's $ite")
+        path = patch.dict(os.environ, {"PATH": f"{programs}:{os.environ['PATH']}"})
+        recorded = []
+        log_data = patch.object(Base, "log", new=lambda self: recorded.append(str(self.data)))
+        with path, log_data, patch.object(Base, "update_redis"):
+            _, _, limited_password = bench.create_mariadb_user("site.test", "r00t", "fake_db")
+            site.tables  # noqa: B018
+        with open(log) as f:
+            seen = f.read()
+        self.assertIn("CREATE OR REPLACE USER 'fake_db_limited'", seen)
+        self.assertIn('password="r00t"', seen)
+        self.assertIn('password="it\'s $ite"', seen)
+        argv = "".join(line for line in seen.splitlines() if line.startswith("argv: "))
+        for password in ("r00t", limited_password, "$ite"):
+            self.assertNotIn(password, argv)
+            self.assertNotIn(password, "".join(recorded))
+
+    def test_exit_code_is_known_when_the_output_ends_first(self):
+        base = Base()
+        base.directory = self.root
+        base.job = base.job_record = None
+        with patch.object(Base, "log"), patch.object(Base, "update_redis"), self.assertRaises(AgentException):
+            base.execute("exec >&- 2>&-; sleep 0.3; exit 3")
 
     def test_command_reads_its_input_to_the_end(self):
         base = Base()

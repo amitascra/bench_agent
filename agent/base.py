@@ -50,6 +50,7 @@ class Base:
         skip_output_log=False,
         executable=None,
         non_zero_throw=True,
+        env=None,
     ):
         directory = directory or self.directory
         start = datetime.now()
@@ -64,6 +65,7 @@ class Base:
                 input,
                 executable,
                 non_zero_throw,
+                env,
             )
         except subprocess.CalledProcessError as e:
             output = str(e.output or "")
@@ -90,7 +92,7 @@ class Base:
             self.log()
         return self.data
 
-    def run_subprocess(self, command, directory, input, executable, non_zero_throw=True):
+    def run_subprocess(self, command, directory, input, executable, non_zero_throw=True, env=None):
         # Start a child process and start reading output immediately
         with subprocess.Popen(
             command,
@@ -100,12 +102,14 @@ class Base:
             cwd=directory,
             shell=True,
             executable=executable,
+            env={**os.environ, **env} if env else None,
         ) as process:
             if input:
                 process._stdin_write(input.encode())
 
             output = self.parse_output(process)
-            returncode = process.poll() or 0
+            # The output can end before the process does, and poll() then has no exit code
+            returncode = process.wait()
             # This is equivalent of check=True
             # Raise an exception if the process returns a non-zero return code
             if non_zero_throw and returncode:

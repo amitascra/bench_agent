@@ -16,6 +16,7 @@ import requests
 from agent.base import AgentException, Base
 from agent.database import Database
 from agent.job import job, step
+from agent.mariadb_client import password_env
 from agent.names import check_name
 from agent.utils import b2mb, compute_file_hash, get_size
 
@@ -62,15 +63,17 @@ class Site(Base):
 
     @property
     def mysql_login(self) -> str:
-        """The login options for mysql and mysqldump, each one shell word.
+        """The login options for mysql and mysqldump, each one shell word, without the password.
 
         They come from site_config.json, which code inside the container can
         change, while the command runs on the server itself.
         """
-        return (
-            f"-h {quote(str(self.host))} -P {quote(str(self.db_port))} "
-            f"-u {quote(str(self.user))} -p{quote(str(self.password))}"
-        )
+        return f"-h {quote(str(self.host))} -P {quote(str(self.db_port))} -u {quote(str(self.user))}"
+
+    def execute_mysql(self, command, executable=None):
+        # The password stays out of argv, logs and job data
+        with password_env(self.password) as env:
+            return self.execute(command, executable=executable, env=env)
 
     def bench_execute(self, command, input=None):
         return self.bench.docker_execute(f"bench --site {quote(self.name)} {command}", input=input)
@@ -430,7 +433,7 @@ class Site(Base):
         data = {"tables": {}}
         for backup_file in os.listdir(self.backup_directory):
             backup_file_path = os.path.join(self.backup_directory, backup_file)
-            output = self.execute(
+            output = self.execute_mysql(
                 "set -o pipefail && "
                 f"gunzip -c {quote(backup_file_path)} | "
                 f"mysql {self.mysql_login} "
@@ -598,7 +601,7 @@ class Site(Base):
         data = {"tables": {}}
         for table in tables:
             backup_file = os.path.join(self.backup_directory, f"{table}.sql.gz")
-            output = self.execute(
+            output = self.execute_mysql(
                 "set -o pipefail && "
                 "mysqldump --single-transaction --quick --lock-tables=false "
                 f"{self.mysql_login} "
@@ -685,7 +688,7 @@ class Site(Base):
         for table in self.tables_to_restore:
             backup_file = os.path.join(self.backup_directory, f"{table}.sql.gz")
             if os.path.exists(backup_file):
-                output = self.execute(
+                output = self.execute_mysql(
                     "set -o pipefail && "
                     f"gunzip -c {quote(backup_file)} | "
                     f"mysql {self.mysql_login} "
@@ -703,7 +706,9 @@ class Site(Base):
         data = {"dropped": {}}
         for table in new_tables:
             drop_query = f"DROP TABLE {quote_identifier(table)}"
-            output = self.execute(f"mysql {self.mysql_login} {quote(self.database)} -e {quote(drop_query)}")
+            output = self.execute_mysql(
+                f"mysql {self.mysql_login} {quote(self.database)} -e {quote(drop_query)}"
+            )
             data["dropped"][table] = output
         return data
 
@@ -807,16 +812,16 @@ print(">>>" + frappe.session.sid + "<<<")
             " defkey = 'time_zone' and parent = '__default'"
         )
         try:
-            timezone = self.execute(f"mysql {self.mysql_login} --connect-timeout 3 -sN -e {quote(query)}")[
-                "output"
-            ].strip()
+            timezone = self.execute_mysql(
+                f"mysql {self.mysql_login} --connect-timeout 3 -sN -e {quote(query)}"
+            )["output"].strip()
         except Exception:
             timezone = ""
         return timezone
 
     @property
     def tables(self):
-        return self.execute(
+        return self.execute_mysql(
             f"mysql --disable-column-names -B -e 'SHOW TABLES' {self.mysql_login} {quote(self.database)}"
         )["output"].split("\n")
 
@@ -867,7 +872,7 @@ print(">>>" + frappe.session.sid + "<<<")
         for table in tables:
             query = f"OPTIMIZE TABLE {quote_identifier(table)}"
             try:
-                self.execute(f"mysql -sN {self.mysql_login} {quote(self.database)} -e {quote(query)}")
+                self.execute_mysql(f"mysql -sN {self.mysql_login} {quote(self.database)} -e {quote(query)}")
                 optimized_tables.append(table)
             except:  # noqa # pylint: disable=bare-except
                 failed_optimizations.append(table)
@@ -952,7 +957,7 @@ print(">>>" + frappe.session.sid + "<<<")
 
             query = f'SELECT size FROM press_meta.schema_sizes WHERE `schema` = "{self.database}"'
             command = f"mysql -sN {self.mysql_login} -e {quote(query)}"
-            database_size = self.execute(command).get("output")
+            database_size = self.execute_mysql(command).get("output")
 
         except Exception:
             # Fallback to old way if press_meta is not available
@@ -966,7 +971,7 @@ print(">>>" + frappe.session.sid + "<<<")
                 " GROUP BY `table_schema`"
             )
             command = f"mysql -sN {self.mysql_login} -e {quote(query)}"
-            database_size = self.execute(command).get("output")
+            database_size = self.execute_mysql(command).get("output")
 
         try:
             assert database_size is not None, "Could not fetch database size"
@@ -1017,7 +1022,7 @@ print(">>>" + frappe.session.sid + "<<<")
             " GROUP BY `table_schema`"
         )
         command = f"mysql -sN {self.mysql_login} -e {quote(query)}"
-        database_size = self.execute(command).get("output")
+        database_size = self.execute_mysql(command).get("output")
 
         try:
             return int(database_size)
@@ -1035,7 +1040,7 @@ print(">>>" + frappe.session.sid + "<<<")
                 " OR `data_free` > 100 * 1024 * 1024)"
             )
             command = f"mysql -sN {self.mysql_login} -e {quote(query)}"
-            output = self.execute(command).get("output")
+            output = self.execute_mysql(command).get("output")
             return [line.split("\t") for line in output.splitlines()]
         except Exception:
             return []

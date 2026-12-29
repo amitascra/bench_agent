@@ -25,6 +25,7 @@ from agent.app import App
 from agent.base import AgentException, Base
 from agent.exceptions import InvalidSiteConfigException, SiteNotExistsException
 from agent.job import job, step
+from agent.mariadb_client import password_env
 from agent.names import check_database_name, check_image, check_name, is_domain, is_host_and_port
 from agent.site import Site
 from agent.utils import download_file, end_execution, get_execution_result, get_size
@@ -167,12 +168,13 @@ class Bench(Base):
                 traceback.print_exc()
         return analytics
 
-    def execute(self, command, input=None, non_zero_throw=True):
+    def execute(self, command, input=None, non_zero_throw=True, env=None):
         return super().execute(
             command,
             directory=self.directory,
             input=input,
             non_zero_throw=non_zero_throw,
+            env=env,
         )
 
     def docker_execute(self, command, input=None, subdir=None, non_zero_throw=True, as_root: bool = False):
@@ -262,11 +264,11 @@ class Bench(Base):
     def get_random_string(self, length):
         return "".join(choices(string.ascii_letters + string.digits, k=length))
 
-    def _root_query_command(self, mariadb_root_password, query):
-        return (
-            f"mysql -h {quote(str(self.host))} -P {quote(str(self.db_port))} "
-            f"-uroot -p{quote(mariadb_root_password)} -e {quote(query)}"
-        )
+    def execute_as_mariadb_root(self, query, mariadb_root_password):
+        # The query can hold a password, so it goes through stdin; neither is in argv or job data
+        command = f"mysql -h {quote(str(self.host))} -P {quote(str(self.db_port))} -uroot"
+        with password_env(mariadb_root_password) as env:
+            return self.execute(command, input=query, env=env)
 
     def create_mariadb_user(self, site, mariadb_root_password, database=None):
         database = check_database_name(database or self.get_database_name(site))
@@ -281,8 +283,7 @@ class Bench(Base):
             "FLUSH PRIVILEGES",
         ]
         for query in queries:
-            command = self._root_query_command(mariadb_root_password, query)
-            self.execute(command)
+            self.execute_as_mariadb_root(query, mariadb_root_password)
         return database, user, password
 
     def drop_mariadb_user(self, site, mariadb_root_password, database=None):
@@ -294,8 +295,7 @@ class Bench(Base):
             "FLUSH PRIVILEGES",
         ]
         for query in queries:
-            command = self._root_query_command(mariadb_root_password, query)
-            self.execute(command)
+            self.execute_as_mariadb_root(query, mariadb_root_password)
 
     def fetch_monitor_data(self):
         lines = []

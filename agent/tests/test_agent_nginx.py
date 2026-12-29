@@ -45,3 +45,7 @@ class TestAgentConfigFiles(unittest.TestCase):
         self.server._generate_agent_nginx_config()
         self.assertIn("listen 443 ssl default_server;", self._read("nginx.conf"))
         self.assertNotIn("http2", self._read("nginx.conf"))
+
+    def test_worker_does_not_log_the_arguments_of_a_job(self):
+        self.server._generate_supervisor_config()
+        self.assertIn("rq worker --disable-job-desc-logging", self._read("supervisor.conf"))
