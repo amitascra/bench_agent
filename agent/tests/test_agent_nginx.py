@@ -46,6 +46,15 @@ class TestAgentConfigFiles(unittest.TestCase):
         self.assertIn("listen 443 ssl default_server;", self._read("nginx.conf"))
         self.assertNotIn("http2", self._read("nginx.conf"))
 
+    def test_a_site_that_is_not_here_is_not_answered_as_one_that_works(self):
+        """Its page used to come with status 200, so a check took it for the site."""
+        self.server._generate_agent_nginx_config()
+        block = self._read("nginx.conf").split("location / {")[1].split("}")[0]
+        self.assertEqual(
+            [line.strip() for line in block.strip().splitlines()],
+            ["error_page 503 /home.html;", "return 503;"],
+        )
+
     def test_worker_does_not_log_the_arguments_of_a_job(self):
         self.server._generate_supervisor_config()
         self.assertIn("rq worker --disable-job-desc-logging", self._read("supervisor.conf"))

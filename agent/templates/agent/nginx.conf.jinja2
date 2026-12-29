@@ -310,9 +310,15 @@ server {
 
 	{% else %}
 
+	# No site here has this name. The page says so, and so does the status.
 	location / {
+		error_page 503 /home.html;
+		return 503;
+	}
+
+	location = /home.html {
+		internal;
 		root {{ pages_directory }};
-		try_files /home.html /dev/null;
 	}
 
 	{% endif %}
