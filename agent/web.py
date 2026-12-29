@@ -258,6 +258,8 @@ def _job_to_dict(model):
                 "name": step.name,
                 "status": step.status,
                 "data": step.data,
+                # In seconds; None while it runs
+                "duration": (step.end - step.start).total_seconds() if step.end else None,
             }
             for step in model.steps
         ],
