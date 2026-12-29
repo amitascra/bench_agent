@@ -213,6 +213,19 @@ class TestQuoting(CommandInjectionTestCase):
         with patch.object(Base, "log"), patch.object(Base, "update_redis"), self.assertRaises(AgentException):
             base.execute("exec >&- 2>&-; sleep 0.3; exit 3")
 
+    def test_redis_of_a_bench_is_not_open_to_the_network(self):
+        """It has no password, and what is in its cache is unpickled"""
+        bench = self._bench()
+        bench.set_bench_config(
+            {**bench.bench_config, "socketio_port": 19000, "codeserver_port": 18088, "rq_port": 11001}
+        )
+        with self._record():
+            bench.start()
+        words = shlex.split(self.commands[-1])
+        published = [words[index + 1] for index, word in enumerate(words) if word == "-p"]
+        self.assertTrue(any(port.endswith(":13000") for port in published))
+        self.assertEqual([port for port in published if not port.startswith("127.0.0.1:")], [])
+
     def test_command_reads_its_input_to_the_end(self):
         base = Base()
         base.directory = self.root
