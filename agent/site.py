@@ -84,7 +84,11 @@ class Site(Base):
     @step("Rename Site")
     def rename(self, new_name):
         check_name(new_name)
-        os.rename(self.directory, os.path.join(self.bench.sites_directory, new_name))
+        target = os.path.join(self.bench.sites_directory, new_name)
+        # os.rename puts the folder in place of an empty one without a word
+        if os.path.lexists(target):
+            raise FileExistsError(f"{new_name} exists already")
+        os.rename(self.directory, target)
         self.name = new_name
 
     @job("Run After Migrate Steps")

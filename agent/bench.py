@@ -233,22 +233,31 @@ class Bench(Base):
         new_name: str,
         create_user: dict | None = None,
         config: dict | None = None,
+        admin_password: str | None = None,
+        unused: bool = False,
     ):
-        site = get_site_from_name(site, new_name, self)
-        site.enable_maintenance_mode()
-        site.wait_till_ready()
+        """Give a site another name.
+
+        admin_password: the Administrator gets this password, before the site has its new name.
+        unused: nobody has the site yet, so it is not closed for the change.
+        """
+        site = self._site_to_rename(site, new_name, only_as_asked=bool(admin_password or unused))
+        if not unused:
+            site.enable_maintenance_mode()
+            site.wait_till_ready()
+        if admin_password:
+            site.set_admin_password(admin_password)
+        config = config or {}
+        if site.config.get("host_name") == f"https://{site.name}":
+            config.update({"host_name": f"https://{new_name}"})
         if config:
-            if site.config.get("host_name") == f"https://{site.name}":
-                config.update({"host_name": f"https://{new_name}"})
             site.update_config(config)
-        else:
-            if site.config.get("host_name") == f"https://{site.name}":
-                site.update_config({"host_name": f"https://{new_name}"})
         site.rename(new_name)
         self.setup_nginx()
         self.server.reload_nginx()
-        site.disable_maintenance_mode()
-        site.enable_scheduler()
+        if not unused:
+            site.disable_maintenance_mode()
+            site.enable_scheduler()
         if create_user and create_user.get("email"):
             site.create_user(
                 create_user.get("email"),
@@ -256,6 +265,16 @@ class Bench(Base):
                 create_user.get("last_name"),
                 create_user.get("password"),
             )
+
+    def _site_to_rename(self, name: str, new_name: str, only_as_asked: bool) -> Site:
+        if not only_as_asked:
+            return get_site_from_name(name, new_name, self)
+        # Only the site that was asked for. One that has the new name already
+        # is somebody's, and its password is not ours to change.
+        site = Site(name, self)
+        if os.path.lexists(os.path.join(self.sites_directory, new_name)):
+            raise Exception(f"{new_name} exists already")
+        return site
 
     def get_database_name(self, site):
         site_directory = os.path.join(self.sites_directory, "sites", site)

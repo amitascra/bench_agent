@@ -347,6 +347,42 @@ class TestRoutes(CommandInjectionTestCase):
             with self.subTest(path=path):
                 self.assertEqual(self._request("POST", path, data).json, {"job": 1})
 
+    def _bench_with_sites_in(self, directory):
+        bench = self.server.return_value.get_bench.return_value
+        bench.sites_directory = directory
+        bench.rename_site_job.return_value = 1
+        return bench
+
+    def test_rename_takes_the_password_and_says_the_site_is_unused(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            bench = self._bench_with_sites_in(directory)
+            data = {"new_name": "new.test", "admin_password": "fake", "unused": True}
+            answer = self._request("POST", "/benches/b1/sites/old.test/rename", data)
+        self.assertEqual(answer.json, {"job": 1})
+        bench.rename_site_job.assert_called_once_with(
+            "old.test", "new.test", None, None, admin_password="fake", unused=True
+        )
+
+    def test_rename_refuses_a_name_that_is_taken_and_a_name_that_is_not_plain(self):
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            bench = self._bench_with_sites_in(directory)
+            os.mkdir(os.path.join(directory, "taken.test"))
+            taken = self._request("POST", "/benches/b1/sites/old.test/rename", {"new_name": "taken.test"})
+            bad = self._request("POST", "/benches/b1/sites/old.test/rename", {"new_name": "x; touch y"})
+            folder = self._request("POST", "/benches/b1/sites/old.test/rename", {"new_name": ".."})
+        self.assertEqual(taken.status_code, 409)
+        self.assertEqual(bad.status_code, 400)
+        self.assertEqual(folder.status_code, 400)
+        bench.rename_site_job.assert_not_called()
+
+    def test_features_name_the_rename(self):
+        self.assertIn("rename-site", self._request("GET", "/features").json["features"])
+
     def test_server_details_hide_the_secrets(self):
         config = self._request("GET", "/server").json
         self.assertEqual(config["name"], "n1")

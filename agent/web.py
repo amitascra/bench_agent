@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from base64 import b64decode
 from functools import wraps
 
@@ -205,6 +206,46 @@ def move_site_to_bench(source, site):
         data.get("deactivate", True),
         data.get("activate", True),
         data.get("skip_failing_patches", False),
+    )
+    return jsonify({"job": job})
+
+
+# What this agent can do that older ones cannot. The platform asks before it relies on one.
+FEATURES = ["rename-site"]
+
+
+@application.route("/features")
+def features():
+    return jsonify({"features": FEATURES})
+
+
+@application.route("/benches/<string:bench>/sites/<string:site>/rename", methods=["POST"])
+@validate_bench_and_site
+def rename_site(bench, site):
+    """
+    POST /benches/bench-1/sites/old.frappe.cloud/rename
+    {
+        "new_name": "new.frappe.cloud",
+        "admin_password": "admin",
+        "unused": true,
+        "config": {"monitor": 1},
+        "create_user": {"email": "...", "first_name": "...", "last_name": "...", "password": "..."}
+    }
+
+    Only new_name is required. unused: nobody has the site yet, so it stays open.
+    """
+    data = request.json
+    new_name = check_name(data["new_name"])
+    bench_obj = Server().get_bench(bench)
+    if os.path.lexists(os.path.join(bench_obj.sites_directory, new_name)):
+        return jsonify({"message": f"{new_name} exists already"}), 409
+    job = bench_obj.rename_site_job(
+        check_name(site),
+        new_name,
+        data.get("create_user"),
+        data.get("config"),
+        admin_password=data.get("admin_password"),
+        unused=bool(data.get("unused")),
     )
     return jsonify({"job": job})
 

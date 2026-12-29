@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -115,6 +116,85 @@ class TestSite(unittest.TestCase):
 
         self.assertTrue(os.path.exists(os.path.join(self.sites_directory, new_name)))
         self.assertFalse(os.path.exists(os.path.join(self.sites_directory, old_name)))
+
+    def test_rename_site_refuses_a_name_that_is_taken(self):
+        bench = self._get_test_bench()
+        self._create_test_site("old-site-name")
+        os.makedirs(os.path.join(self.sites_directory, "taken-name"))
+        with patch.object(Site, "config"):
+            site = Site("old-site-name", bench)
+
+        with patch.object(Site, "rename", new=Site.rename.__wrapped__), self.assertRaises(FileExistsError):
+            site.rename("taken-name")
+
+        self.assertTrue(os.path.exists(os.path.join(self.sites_directory, "old-site-name")))
+        self.assertEqual(site.name, "old-site-name")
+
+    def _rename_job(self, bench, *args, **kwargs):
+        """The job without its queue, and what it did, in order."""
+        done = []
+
+        def note(name):
+            return lambda *a, **k: done.append(name)
+
+        plain_rename = Site.rename.__wrapped__
+
+        def rename(site, new_name):
+            done.append("rename")
+            plain_rename(site, new_name)
+
+        bench.server.reload_nginx = note("reload nginx")
+        with contextlib.ExitStack() as stack:
+            for target, name, replacement in (
+                (Site, "enable_maintenance_mode", note("close")),
+                (Site, "wait_till_ready", note("wait")),
+                (Site, "disable_maintenance_mode", note("open")),
+                (Site, "enable_scheduler", note("scheduler")),
+                (Site, "set_admin_password", note("password")),
+                (Site, "rename", rename),
+                (Bench, "setup_nginx", note("nginx")),
+            ):
+                stack.enter_context(patch.object(target, name, replacement))
+            Bench.rename_site_job.__wrapped__(bench, *args, **kwargs)
+        return done
+
+    def test_unused_site_gets_its_password_then_its_name_and_is_never_closed(self):
+        bench = self._get_test_bench()
+        self._create_test_site("spare.internal")
+        self._make_site_config("spare.internal")
+
+        done = self._rename_job(bench, "spare.internal", "shop.test", admin_password="fake", unused=True)
+
+        self.assertEqual(done, ["password", "rename", "nginx", "reload nginx"])
+        self.assertTrue(os.path.exists(os.path.join(self.sites_directory, "shop.test")))
+        self.assertFalse(os.path.exists(os.path.join(self.sites_directory, "spare.internal")))
+
+    def test_site_in_use_is_closed_while_it_is_renamed(self):
+        bench = self._get_test_bench()
+        self._create_test_site("old.test")
+        self._make_site_config("old.test")
+
+        done = self._rename_job(bench, "old.test", "new.test")
+
+        self.assertEqual(done, ["close", "wait", "rename", "nginx", "reload nginx", "open", "scheduler"])
+
+    def test_password_is_never_set_on_a_site_that_has_the_new_name_already(self):
+        bench = self._get_test_bench()
+        self._create_test_site("shop.test")
+        self._make_site_config("shop.test")
+
+        # The site to rename is gone, as after the same request ran twice
+        with self.assertRaises(OSError):
+            self._rename_job(bench, "spare.internal", "shop.test", admin_password="fake", unused=True)
+
+        self._create_test_site("spare.internal")
+        self._make_site_config("spare.internal")
+        done = []
+        with self.assertRaises(Exception) as refused:
+            done = self._rename_job(bench, "spare.internal", "shop.test", admin_password="fake", unused=True)
+        self.assertIn("exists already", str(refused.exception))
+        self.assertEqual(done, [])
+        self.assertTrue(os.path.exists(os.path.join(self.sites_directory, "spare.internal")))
 
     @unittest.skip("fails with 'Server' has no attr 'job'")
     def test_valid_sites_property_of_bench_throws_if_site_config_is_corrupt(
