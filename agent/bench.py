@@ -19,6 +19,7 @@ from textwrap import indent
 from typing import TYPE_CHECKING, TypedDict
 from urllib.parse import urlparse
 
+import filelock
 import requests
 
 from agent.app import App
@@ -50,6 +51,10 @@ if TYPE_CHECKING:
         setup_requirements_python: bool
         rebuild_frontend: bool
         migrate_sites: bool
+
+
+# Longer than a rename waits for the jobs of its site
+RENAME_LOCK_TIMEOUT = 900
 
 
 class Bench(Base):
@@ -251,23 +256,27 @@ class Bench(Base):
         admin_password: the Administrator gets this password, before the site has its new name.
         unused: nobody has the site yet, so it is not closed for the change.
         """
-        site = self._site_to_rename(site, new_name, only_as_asked=bool(admin_password or unused))
-        if not unused:
-            site.enable_maintenance_mode()
-            site.wait_till_ready()
-        if admin_password:
-            site.set_admin_password(admin_password)
-        config = config or {}
-        if site.config.get("host_name") == f"https://{site.name}":
-            config.update({"host_name": f"https://{new_name}"})
-        if config:
-            site.update_config(config)
-        site.rename(new_name)
-        self.setup_nginx()
-        self.server.reload_nginx()
-        if not unused:
-            site.disable_maintenance_mode()
-            site.enable_scheduler()
+        # One rename of a site at a time, with its password: the next one then
+        # finds the site gone. In the bench's folder, which the container has not.
+        lock = os.path.join(self.directory, f".rename-{hashlib.sha1(site.encode()).hexdigest()}.lock")
+        with filelock.FileLock(lock, timeout=RENAME_LOCK_TIMEOUT):
+            self._rename_site(site, new_name, create_user, config, admin_password, unused)
+
+    def _rename_site(self, site, new_name, create_user, config, admin_password, unused):
+        site = self._site_to_rename(site, new_name, only_as_asked=admin_password is not None or unused)
+        if site.name == new_name:
+            # The same request ran before. It may have been stopped after the rename,
+            # so the site is not closed again, only opened.
+            self._open_renamed_site(site)
+            return
+        was_open = not site.config.get("maintenance_mode")
+        try:
+            self._change_name(site, new_name, config or {}, admin_password, unused)
+        except Exception:
+            if was_open and not unused:
+                with suppress(Exception):
+                    site.disable_maintenance_mode()
+            raise
         if create_user and create_user.get("email"):
             site.create_user(
                 create_user.get("email"),
@@ -276,14 +285,35 @@ class Bench(Base):
                 create_user.get("password"),
             )
 
+    def _change_name(self, site: Site, new_name, config, admin_password, unused):
+        if not unused:
+            site.enable_maintenance_mode()
+            site.wait_till_ready()
+        if admin_password is not None:
+            site.set_admin_password(admin_password)
+        if site.config.get("host_name") == f"https://{site.name}":
+            config.update({"host_name": f"https://{new_name}"})
+        if config:
+            site.update_config(config)
+        site.rename(new_name)
+        if unused:
+            self.setup_nginx()
+            self.server.reload_nginx()
+        else:
+            self._open_renamed_site(site)
+
+    def _open_renamed_site(self, site: Site):
+        self.setup_nginx()
+        self.server.reload_nginx()
+        site.disable_maintenance_mode()
+        site.enable_scheduler()
+
     def _site_to_rename(self, name: str, new_name: str, only_as_asked: bool) -> Site:
-        if not only_as_asked:
-            return get_site_from_name(name, new_name, self)
-        # Only the site that was asked for. One that has the new name already
-        # is somebody's, and its password is not ours to change.
-        site = Site(name, self)
-        if os.path.lexists(os.path.join(self.sites_directory, new_name)):
-            raise Exception(f"{new_name} exists already")
+        # only_as_asked: a site that has the new name already is somebody's,
+        # and its password is not ours to change.
+        site = Site(name, self) if only_as_asked else get_site_from_name(name, new_name, self)
+        if site.name != new_name and os.path.lexists(os.path.join(self.sites_directory, new_name)):
+            raise FileExistsError(f"{new_name} exists already")
         return site
 
     def get_database_name(self, site):

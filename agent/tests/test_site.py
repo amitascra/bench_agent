@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 import shutil
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -130,12 +131,17 @@ class TestSite(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.sites_directory, "old-site-name")))
         self.assertEqual(site.name, "old-site-name")
 
-    def _rename_job(self, bench, *args, **kwargs):
+    def _rename_job(self, bench, *args, done=None, fail_at=None, **kwargs):
         """The job without its queue, and what it did, in order."""
-        done = []
+        done = [] if done is None else done
 
         def note(name):
-            return lambda *a, **k: done.append(name)
+            def step(*a, **k):
+                done.append(name)
+                if name == fail_at:
+                    raise AgentException({"output": f"{name} failed"})
+
+            return step
 
         plain_rename = Site.rename.__wrapped__
 
@@ -177,6 +183,95 @@ class TestSite(unittest.TestCase):
         done = self._rename_job(bench, "old.test", "new.test")
 
         self.assertEqual(done, ["close", "wait", "rename", "nginx", "reload nginx", "open", "scheduler"])
+
+    def test_same_request_twice_leaves_the_site_open(self):
+        bench = self._get_test_bench()
+        self._create_test_site("old.test")
+        self._make_site_config("old.test")
+        self._rename_job(bench, "old.test", "new.test")
+
+        done = self._rename_job(bench, "old.test", "new.test")
+
+        self.assertEqual(done, ["nginx", "reload nginx", "open", "scheduler"])
+
+    def test_name_that_is_taken_meanwhile_is_refused_before_the_site_is_closed(self):
+        bench = self._get_test_bench()
+        for name in ("old.test", "new.test"):
+            self._create_test_site(name)
+            self._make_site_config(name)
+        done = []
+        with self.assertRaises(FileExistsError):
+            self._rename_job(bench, "old.test", "new.test", done=done)
+        self.assertEqual(done, [])
+
+    def test_site_is_opened_again_when_its_rename_fails(self):
+        for step in ("close", "wait", "password", "nginx", "reload nginx"):
+            with self.subTest(step=step):
+                bench = self._get_test_bench()
+                name = f"{step.replace(' ', '-')}.test"
+                self._create_test_site(name)
+                self._make_site_config(name)
+                done = []
+                with self.assertRaises(AgentException) as failed:
+                    self._rename_job(
+                        bench, name, f"new-{name}", admin_password="fake", done=done, fail_at=step
+                    )
+                self.assertEqual(failed.exception.data["output"], f"{step} failed")
+                self.assertEqual(done[-1], "open")
+
+    def test_site_that_was_closed_before_stays_closed_when_its_rename_fails(self):
+        bench = self._get_test_bench()
+        self._create_test_site("old.test")
+        self._make_site_config("old.test", '{"db_name": "a", "db_password": "b", "maintenance_mode": 1}')
+        done = []
+        with self.assertRaises(AgentException):
+            self._rename_job(bench, "old.test", "new.test", done=done, fail_at="wait")
+        self.assertEqual(done, ["close", "wait"])
+
+    def test_two_renames_of_one_spare_do_not_mix_their_passwords(self):
+        bench = self._get_test_bench()
+        self._create_test_site("spare.internal")
+        self._make_site_config("spare.internal")
+        bench.server.reload_nginx = lambda: None
+        first_is_in, go_on = threading.Event(), threading.Event()
+        passwords, results = [], {}
+
+        def set_password(site, password):
+            passwords.append(password)
+            first_is_in.set()
+            go_on.wait(10)
+
+        def run(name):
+            try:
+                Bench.rename_site_job.__wrapped__(
+                    self._get_test_bench_like(bench), "spare.internal", name, admin_password=name, unused=True
+                )
+                results[name] = "renamed"
+            except Exception as e:
+                results[name] = type(e).__name__
+
+        plain_rename = Site.rename.__wrapped__
+        steps = patch.multiple(Site, set_admin_password=set_password, rename=plain_rename)
+        with steps, patch.object(Bench, "setup_nginx"):
+            alice = threading.Thread(target=run, args=("alice.test",))
+            bob = threading.Thread(target=run, args=("bob.test",))
+            alice.start()
+            self.assertTrue(first_is_in.wait(10))
+            bob.start()
+            bob.join(0.5)
+            self.assertTrue(bob.is_alive(), "the second rename did not wait")
+            go_on.set()
+            alice.join(10)
+            bob.join(10)
+
+        self.assertEqual(passwords, ["alice.test"])
+        self.assertEqual(results, {"alice.test": "renamed", "bob.test": "OSError"})
+
+    def _get_test_bench_like(self, bench):
+        """Another worker has objects of its own for the same bench"""
+        other = self._get_test_bench()
+        other.server = bench.server
+        return other
 
     def test_password_is_never_set_on_a_site_that_has_the_new_name_already(self):
         bench = self._get_test_bench()
