@@ -149,10 +149,10 @@ class Job(Action):
 
     @save
     def stop(self):
-        send_stop_job_command(self.redis, self.job.get_id())
+        send_stop_job_command(self.redis, self.job.id)
         self.job.refresh()
-        # `data` holds the pickled arguments, passwords included
-        job = {key: value for key, value in self.job.to_dict().items() if key != "data"}
+        # `data` holds the pickled arguments, passwords included, and so can `description`
+        job = {key: value for key, value in self.job.to_dict().items() if key not in ("data", "description")}
         self.model.data = json.dumps(job, default=str)
         self.model.status = "Failure"
         self.end()
@@ -225,6 +225,8 @@ def job(name: str, priority="default", timeout=None, on_success=None, on_failure
             timeout=final_timeout,
             result_ttl=24 * 3600,
             job_id=str(instance.job_record.model.id),
+            # RQ would describe the job by its call, with all arguments
+            description=name,
             on_success=on_success or callback,
             on_failure=on_failure or callback,
         )
