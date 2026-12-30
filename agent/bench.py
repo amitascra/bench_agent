@@ -26,7 +26,14 @@ from agent.base import AgentException, Base
 from agent.exceptions import InvalidSiteConfigException, SiteNotExistsException
 from agent.job import job, step
 from agent.mariadb_client import password_env
-from agent.names import check_database_name, check_image, check_name, is_domain, is_host_and_port
+from agent.names import (
+    check_database_name,
+    check_image,
+    check_name,
+    check_password,
+    is_domain,
+    is_host_and_port,
+)
 from agent.site import Site
 from agent.utils import download_file, end_execution, get_execution_result, get_size
 
@@ -197,14 +204,17 @@ class Bench(Base):
 
     @step("New Site")
     def bench_new_site(self, name, mariadb_root_password, admin_password):
+        # Without --admin-password bench asks for it and reads it from its input,
+        # up to version 15 a second time to compare
+        answers = f"{check_password(admin_password)}\n" * 2
         site_database, temp_user, temp_password = self.create_mariadb_user(name, mariadb_root_password)
         try:
             return self.docker_execute(
                 f"bench new-site --no-mariadb-socket "
                 f"--mariadb-root-username {temp_user} "
                 f"--mariadb-root-password {temp_password} "
-                f"--admin-password {quote(admin_password)} "
-                f"--db-name {quote(site_database)} {quote(name)}"
+                f"--db-name {quote(site_database)} {quote(name)}",
+                input=answers,
             )
         finally:
             self.drop_mariadb_user(name, mariadb_root_password, site_database)

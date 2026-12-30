@@ -17,7 +17,7 @@ from agent.base import AgentException, Base
 from agent.database import Database
 from agent.job import job, step
 from agent.mariadb_client import password_env
-from agent.names import check_name
+from agent.names import check_password, check_site_name
 from agent.utils import b2mb, compute_file_hash, get_size
 
 if TYPE_CHECKING:
@@ -34,7 +34,7 @@ class Site(Base):
         super().__init__()
 
         # Code inside the container can make a folder of any name
-        self.name = check_name(name)
+        self.name = check_site_name(name)
         self.bench = bench
         self.directory = os.path.join(self.bench.sites_directory, name)
         self.backup_directory = os.path.join(self.directory, ".migrate")
@@ -83,7 +83,7 @@ class Site(Base):
 
     @step("Rename Site")
     def rename(self, new_name):
-        check_name(new_name)
+        check_site_name(new_name)
         target = os.path.join(self.bench.sites_directory, new_name)
         # os.rename puts the folder in place of an empty one without a word
         if os.path.lexists(target):
@@ -564,7 +564,9 @@ class Site(Base):
 
     @step("Set Administrator Password")
     def set_admin_password(self, password):
-        return self.bench_execute(f"set-admin-password {quote(password)}")
+        # Without an argument bench asks for the password and reads it from its input,
+        # so it is in no command line, in no log and in no process list
+        return self.bench_execute("set-admin-password", input=f"{check_password(password)}\n")
 
     @step("Wait for Enqueued Jobs")
     def wait_till_ready(self):

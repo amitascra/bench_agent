@@ -19,6 +19,17 @@ class TestRedactText(unittest.TestCase):
             "bench --site a.test set-admin-password ********",
         )
 
+    def test_masks_password_that_starts_with_a_dash(self):
+        self.assertEqual(
+            redact_text("bench new-site --admin-password -Fake9 --db-name x"),
+            "bench new-site --admin-password ******** --db-name x",
+        )
+        self.assertEqual(redact_text("tool --password=--fake"), "tool --password=********")
+        self.assertEqual(
+            redact_text("bench --site a.test set-admin-password -Fake9"),
+            "bench --site a.test set-admin-password ********",
+        )
+
     def test_masks_whole_shell_quoted_password(self):
         self.assertEqual(
             redact_text("bench --site a.test set-admin-password 'it'\"'\"'s fake' --x"),

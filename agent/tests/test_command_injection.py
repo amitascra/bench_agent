@@ -12,7 +12,14 @@ from unittest.mock import patch
 
 from agent.base import AgentException, Base
 from agent.bench import Bench, _get_cors_origins, _get_domains
-from agent.names import InvalidNameException, check_database_name, check_image, check_name
+from agent.names import (
+    InvalidNameException,
+    InvalidPasswordException,
+    check_database_name,
+    check_image,
+    check_name,
+    check_site_name,
+)
 from agent.server import Server
 from agent.site import Site
 
@@ -111,7 +118,6 @@ class TestQuoting(CommandInjectionTestCase):
                 "uninstall app": lambda v=value: Site.uninstall_app.__wrapped__(site, v),
                 "user email": lambda v=value: Site.create_user.__wrapped__(site, v, "a", "b", "c"),
                 "user password": lambda v=value: Site.create_user.__wrapped__(site, "a@b.c", "a", "b", v),
-                "admin password": lambda v=value: Site.set_admin_password.__wrapped__(site, v),
                 "plan": lambda v=value: Site.update_plan.__wrapped__(site, v),
                 "table": lambda v=value: site.describe_database_table(v, [v]),
             }
@@ -206,6 +212,52 @@ class TestQuoting(CommandInjectionTestCase):
             self.assertNotIn(password, argv)
             self.assertNotIn(password, "".join(recorded))
 
+    def test_administrator_password_is_given_to_bench_as_its_input(self):
+        """bench asks for it, once for a site that is there and up to twice for a new one"""
+        site, bench = self._site(), self._bench()
+        for password in (
+            "plain",
+            "-dash",
+            "--logout-all-sessions",
+            'it\'s "$ite" `x`',
+            "  spaces ",
+            "pässwörd",
+        ):
+            calls = {
+                f"{password}\n": lambda p=password: Site.set_admin_password.__wrapped__(site, p),
+                f"{password}\n{password}\n": lambda p=password: Bench.bench_new_site.__wrapped__(
+                    bench, "new.test", "root", p
+                ),
+            }
+            for expected, call in calls.items():
+                given = []
+
+                def execute(_, command, input=None, given=given, **kwargs):
+                    given.append((command, input))
+                    return {"output": "", "returncode": 0}
+
+                with self.subTest(expected=expected), patch.object(Base, "execute", new=execute):
+                    call()
+                    ((command, stdin),) = [(c, i) for c, i in given if "docker exec" in c]
+                    self.assertEqual(stdin, expected)
+                    self.assertIn(" -i ", command)
+                    self.assertNotIn("--admin-password", command)
+                    self.assertNotIn(password, shlex.split(command))
+
+    def test_password_that_does_not_fit_in_one_line_is_refused_and_not_repeated(self):
+        site, bench = self._site(), self._bench()
+        for password in ("", "  ", None, 5, "s3cret\nx", "s3cret\rx", "s3cret\0", "s3cret\ud800"):
+            for call in (
+                lambda p=password: Site.set_admin_password.__wrapped__(site, p),
+                lambda p=password: Bench.bench_new_site.__wrapped__(bench, "new.test", "root", p),
+            ):
+                self.commands = []
+                with self.subTest(password=password), self._record():
+                    with self.assertRaises(InvalidPasswordException) as refused:
+                        call()
+                    self.assertNotIn("s3cret", str(refused.exception))
+                    self.assertEqual(self.commands, [])
+
     def test_exit_code_is_known_when_the_output_ends_first(self):
         base = Base()
         base.directory = self.root
@@ -244,6 +296,18 @@ class TestNames(CommandInjectionTestCase):
         for value in (*PAYLOADS, "", "-v", "a b", "a\n"):
             with self.subTest(image=value), self.assertRaises(InvalidNameException):
                 check_image(value)
+
+    def test_name_that_bench_reads_as_something_else_is_not_a_site(self):
+        for value in ("all", "ALL", "apps.txt", "assets", "common_site_config.json", *PAYLOADS):
+            with self.subTest(value=value), self.assertRaises(InvalidNameException):
+                check_site_name(value)
+        for value in ("all.test", "shop.example.com", "site1"):
+            self.assertEqual(check_site_name(value), value)
+        self._site()
+        shutil.copytree(
+            os.path.join(self.sites_directory, "site.test"), os.path.join(self.sites_directory, "all")
+        )
+        self.assertEqual(list(self._bench().sites), ["site.test"])
 
     def test_accepts_names_in_use(self):
         for value in ("bench-1", "bench-0a1b2c", "shop.example.com", "my_app", "erpnext"):
