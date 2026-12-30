@@ -26,7 +26,8 @@ server {
 	ssl_session_cache shared:MozSSL:10m;  # about 40000 sessions
 	ssl_session_tickets off;
 
-	ssl_protocols {{ tls_protocols or 'TLSv1.3' }};
+	# This block is the default for the port, and nginx takes the versions for every site from it
+	ssl_protocols {{ tls_protocols or 'TLSv1.2 TLSv1.3' }};
 	ssl_prefer_server_ciphers off;
 
 	ssl_stapling on;

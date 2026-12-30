@@ -55,6 +55,11 @@ class TestAgentConfigFiles(unittest.TestCase):
             ["error_page 503 /home.html;", "return 503;"],
         )
 
+    def test_the_default_for_the_port_accepts_what_the_sites_accept(self):
+        """nginx takes the TLS versions of every site from the default for the port."""
+        self.server._generate_agent_nginx_config()
+        self.assertIn("ssl_protocols TLSv1.2 TLSv1.3;", self._read("nginx.conf"))
+
     def test_worker_starts_with_an_address_for_errors(self):
         """`rq worker` has no option for it: it is in the environment, and the module
         that reads it is loaded before the first job."""
