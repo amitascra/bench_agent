@@ -444,6 +444,53 @@ class TestRoutes(CommandInjectionTestCase):
         self.assertEqual(folder.status_code, 400)
         bench.rename_site_job.assert_not_called()
 
+    def test_rename_refuses_wrong_input_before_a_job_is_made(self):
+        good = {"new_name": "new.test", "admin_password": "fake"}
+        with tempfile.TemporaryDirectory() as directory:
+            bench = self._bench_with_sites_in(directory)
+            for data in (
+                [],
+                "text",
+                {},
+                {"new_name": None},
+                {"new_name": 5},
+                {"new_name": "all"},
+                {"new_name": "apps.txt"},
+                {**good, "admin_password": ""},
+                {**good, "admin_password": "  "},
+                {**good, "admin_password": 12345678},
+                {**good, "admin_password": ["fake"]},
+                {**good, "admin_password": "s3cret\nx"},
+                {**good, "config": "text"},
+                {**good, "create_user": []},
+                {**good, "unused": "false"},
+            ):
+                with self.subTest(data=data):
+                    answer = self._request("POST", "/benches/b1/sites/old.test/rename", data)
+                    self.assertEqual(answer.status_code, 400)
+                    self.assertNotIn("s3cret", answer.text)
+            answer = self._request("POST", "/benches/b1/sites/all/rename", good)
+            self.assertEqual(answer.status_code, 400)
+            bench.rename_site_job.assert_not_called()
+            # null is the same as not there
+            data = {"new_name": "new.test", "admin_password": None, "config": None, "unused": None}
+            answer = self._request("POST", "/benches/b1/sites/old.test/rename", data)
+        self.assertEqual(answer.json, {"job": 1})
+
+    def test_new_site_refuses_the_name_all_and_a_password_that_is_empty(self):
+        site = {
+            "name": "s.test",
+            "config": {},
+            "apps": [],
+            "mariadb_root_password": "",
+            "admin_password": "x",
+        }
+        for data in ({**site, "name": "all"}, {**site, "admin_password": ""}):
+            with self.subTest(data=data):
+                self.assertEqual(self._request("POST", "/benches/b1/sites", data).status_code, 400)
+        self.server.return_value.get_bench.return_value.new_site.assert_not_called()
+        self.assertEqual(self._request("POST", "/benches/b1/sites", site).json, {"job": 1})
+
     def test_features_name_the_rename(self):
         self.assertIn("rename-site", self._request("GET", "/features").json["features"])
 

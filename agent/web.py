@@ -11,7 +11,14 @@ from passlib.hash import pbkdf2_sha256 as pbkdf2
 
 from agent.job import Job as AgentJob
 from agent.job import JobModel
-from agent.names import InvalidNameException, check_image, check_name
+from agent.names import (
+    InvalidNameException,
+    InvalidPasswordException,
+    check_image,
+    check_name,
+    check_password,
+    check_site_name,
+)
 from agent.redact import redact_secret_keys
 from agent.server import Server
 from agent.ssh import SSHProxy
@@ -32,8 +39,14 @@ SENSITIVE_CONFIG_KEYS = {
 }
 
 
+class InvalidRequestException(ValueError):
+    pass
+
+
 @application.errorhandler(InvalidNameException)
-def invalid_name(error):
+@application.errorhandler(InvalidPasswordException)
+@application.errorhandler(InvalidRequestException)
+def invalid_request(error):
     return jsonify({"message": str(error)}), 400
 
 
@@ -88,9 +101,12 @@ def validate_access_token():
 @application.before_request
 def validate_names():
     """Runs after the token check: every bench and site name in the address"""
-    for key in ("bench", "source", "site"):
-        if key in (request.view_args or {}):
-            check_name(request.view_args[key])
+    names = request.view_args or {}
+    for key in ("bench", "source"):
+        if key in names:
+            check_name(names[key])
+    if "site" in names:
+        check_site_name(names["site"])
 
 
 @application.route("/authentication", methods=["POST"])
@@ -235,12 +251,19 @@ def rename_site(bench, site):
     Only new_name is required. unused: nobody has the site yet, so it stays open.
     """
     data = request.json
-    new_name = check_name(data["new_name"])
+    if not isinstance(data, dict):
+        raise InvalidRequestException("The request has to be an object")
+    new_name = check_site_name(data.get("new_name"))
+    if data.get("admin_password") is not None:
+        check_password(data["admin_password"])
+    for key, kind in (("config", dict), ("create_user", dict), ("unused", bool)):
+        if not isinstance(data.get(key), (kind, type(None))):
+            raise InvalidRequestException(f"{key} has to be of type {kind.__name__}")
     bench_obj = Server().get_bench(bench)
     if os.path.lexists(os.path.join(bench_obj.sites_directory, new_name)):
         return jsonify({"message": f"{new_name} exists already"}), 409
     job = bench_obj.rename_site_job(
-        check_name(site),
+        site,
         new_name,
         data.get("create_user"),
         data.get("config"),
@@ -265,8 +288,10 @@ def new_site(bench):
     }
     """
     data = request.json
-    for name in (data["name"], *data["apps"]):
-        check_name(name)
+    check_site_name(data["name"])
+    for app in data["apps"]:
+        check_name(app)
+    check_password(data["admin_password"])
     job = (
         Server()
         .get_bench(bench)
