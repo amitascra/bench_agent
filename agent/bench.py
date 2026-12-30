@@ -891,7 +891,7 @@ class Bench(Base):
             rq_port = self.bench_config.get("rq_port")
             rq_cache_port = self.bench_config.get("rq_cache_port")
 
-            # Redis has no password here, so it stays on this server
+            # Redis serves this bench alone, so its ports are for this server
             if not rq_cache_port:
                 offset = 18000 - self.bench_config["web_port"]
                 rq_cache_port = 13000 + offset

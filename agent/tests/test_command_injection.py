@@ -266,7 +266,6 @@ class TestQuoting(CommandInjectionTestCase):
             base.execute("exec >&- 2>&-; sleep 0.3; exit 3")
 
     def test_redis_of_a_bench_is_not_open_to_the_network(self):
-        """It has no password, and what is in its cache is unpickled"""
         bench = self._bench()
         bench.set_bench_config(
             {**bench.bench_config, "socketio_port": 19000, "codeserver_port": 18088, "rq_port": 11001}
