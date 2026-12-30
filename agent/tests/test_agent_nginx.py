@@ -55,6 +55,24 @@ class TestAgentConfigFiles(unittest.TestCase):
             ["error_page 503 /home.html;", "return 503;"],
         )
 
+    def test_worker_starts_with_an_address_for_errors(self):
+        """`rq worker` has no option for it: it is in the environment, and the module
+        that reads it is loaded before the first job."""
+        from click.testing import CliRunner
+        from rq.cli import main
+
+        dsn = "https://key@errors.test/1"
+        with patch.object(Server, "config", new={**CONFIG, "sentry_dsn": dsn}):
+            self.server._generate_supervisor_config()
+        worker = self._read("supervisor.conf").split("[program:worker]")[1]
+        self.assertIn(f'environment=PYTHONUNBUFFERED=1, SENTRY_DSN="{dsn}"\n', worker)
+        command = worker.split("rq worker ")[1].split('"\n')[0]
+        self.assertIn("--config agent.job", command)
+        self.assertNotIn(dsn, command)
+        # Every option is one that this version of rq knows
+        answer = CliRunner().invoke(main, ["worker", *command.split(), "--help"])
+        self.assertEqual(answer.exit_code, 0, answer.output)
+
     def test_worker_does_not_log_the_arguments_of_a_job(self):
         self.server._generate_supervisor_config()
         self.assertIn("rq worker --disable-job-desc-logging", self._read("supervisor.conf"))

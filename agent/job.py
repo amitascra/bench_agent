@@ -29,16 +29,22 @@ if TYPE_CHECKING:
     from agent.base import Base
 
 
+# What an error report leaves out: each of these can hold passwords and keys
+NOT_REPORTED = {"stack_frame_variables": False, "http_bodies": [], "queues": False}
+
+
 def setup_sentry():
-    """Report errors without local variables, which can hold passwords and keys"""
+    """Report errors without variables, request bodies and the arguments of jobs"""
     try:
         import sentry_sdk
     except ImportError:
         return
-    # `rq worker --sentry-dsn` has its own client, made before the worker imports this module
-    dsn = os.environ.get("SENTRY_DSN") or sentry_sdk.get_client().dsn
-    if dsn:
-        sentry_sdk.init(dsn=dsn, include_local_variables=False)
+    if dsn := os.environ.get("SENTRY_DSN"):
+        try:
+            sentry_sdk.init(dsn=dsn, data_collection=NOT_REPORTED)
+        except TypeError:
+            # Older than 3.0, which cannot leave all of it out
+            print("Errors are not reported: this needs sentry-sdk 3 or later")
 
 
 setup_sentry()
