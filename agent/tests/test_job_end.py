@@ -142,6 +142,12 @@ class TestCommandOfAJobThatEnds(EndTestCase):
             command.run("echo out; exit 3")
         self.assertEqual((failed.exception.data["returncode"], failed.exception.data["output"]), (3, "out"))
 
+    def test_error_of_a_command_does_not_name_its_password(self):
+        command = self._command()
+        with self.assertRaises(AgentException) as failed:
+            command.run("false --password s3cret-pass")
+        self.assertNotIn("s3cret-pass", str(failed.exception.__cause__))
+
 
 class TestStop(EndTestCase):
     def _in_child(self, text) -> tuple[int, int]:

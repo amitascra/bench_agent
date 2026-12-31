@@ -84,6 +84,18 @@ def redact_secret_keys(value):
     return value
 
 
+def redact_report(value):
+    """Mask passwords in all texts of an error report"""
+    if isinstance(value, dict):
+        return {
+            key: REDACTED if isinstance(key, str) and _is_secret(key) else redact_report(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [redact_report(item) for item in _redact_argv(list(value))]
+    return redact_text(value) if isinstance(value, str) else value
+
+
 def _is_secret(name: str) -> bool:
     name = name.lower()
     return any(word in name for word in ("password", "secret", "token", "encryption_key"))

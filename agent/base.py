@@ -126,7 +126,8 @@ class Base:
         # This is equivalent of check=True
         # Raise an exception if the process returns a non-zero return code
         if non_zero_throw and returncode:
-            raise subprocess.CalledProcessError(returncode, command, output=output)
+            # The error ends up in logs and reports
+            raise subprocess.CalledProcessError(returncode, redact_command(command), output=output)
         return output, returncode
 
     def parse_output(self, process) -> str:

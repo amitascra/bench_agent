@@ -29,7 +29,7 @@ from rq.job import JobStatus
 
 from agent.callbacks import callback
 from agent.processes import is_running, start_time, wait_until_ended
-from agent.redact import redact_call_arguments, redact_text
+from agent.redact import redact_call_arguments, redact_report, redact_text
 
 if TYPE_CHECKING:
     from agent.base import Base
@@ -37,6 +37,11 @@ if TYPE_CHECKING:
 
 # What an error report leaves out: each of these can hold passwords and keys
 NOT_REPORTED = {"stack_frame_variables": False, "http_bodies": [], "queues": False}
+
+
+def redact_event(event, hint):
+    """An error can name the command that failed, with a password in it"""
+    return redact_report(event)
 
 
 def setup_sentry():
@@ -47,7 +52,12 @@ def setup_sentry():
         return
     if dsn := os.environ.get("SENTRY_DSN"):
         try:
-            sentry_sdk.init(dsn=dsn, data_collection=NOT_REPORTED)
+            sentry_sdk.init(
+                dsn=dsn,
+                data_collection=NOT_REPORTED,
+                before_send=redact_event,
+                before_breadcrumb=redact_event,
+            )
         except TypeError:
             # Older than 3.0, which cannot leave all of it out
             print("Errors are not reported: this needs sentry-sdk 3 or later")
