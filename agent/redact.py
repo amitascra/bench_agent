@@ -6,11 +6,12 @@ import re
 REDACTED = "********"
 # One shell word: shlex.quote("it's") gives 'it'"'"'s', so join the quoted and bare parts.
 # A lone quote with no partner, such as in cut-off output, takes the rest of the word.
+# It may start with a dash: a password can.
 VALUE = r"""((?:'[^']*'|"[^"]*"|[^\s'"]+)+(?:['"]\S*)?|['"]\S*)"""
 # `--admin-password value` or `--password=value`; `--password-stdin` takes no value
-PASSWORD_FLAG_PATTERN = re.compile(rf"(--(?![\w-]*-stdin\b)[\w-]*password[\w-]*(?:\s+|=))(?!-){VALUE}")
+PASSWORD_FLAG_PATTERN = re.compile(rf"(--(?![\w-]*-stdin\b)[\w-]*password[\w-]*(?:\s+|=)){VALUE}")
 # `bench --site x set-admin-password value`
-ADMIN_PASSWORD_PATTERN = re.compile(rf"(\bset-admin-password\s+)(?!-){VALUE}")
+ADMIN_PASSWORD_PATTERN = re.compile(rf"(\bset-admin-password\s+){VALUE}")
 # `['tool', '--admin-password', 'value']` in a CalledProcessError message
 LIST_PASSWORD_FLAG_PATTERN = re.compile(
     r"""(['"]--(?![\w-]*-stdin\b)[\w-]*password[\w-]*['"],\s*)('[^']*'|"[^"]*")"""
@@ -81,6 +82,18 @@ def redact_secret_keys(value):
     if isinstance(value, (list, tuple)):
         return [redact_secret_keys(item) for item in value]
     return value
+
+
+def redact_report(value):
+    """Mask passwords in all texts of an error report"""
+    if isinstance(value, dict):
+        return {
+            key: REDACTED if isinstance(key, str) and _is_secret(key) else redact_report(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [redact_report(item) for item in _redact_argv(list(value))]
+    return redact_text(value) if isinstance(value, str) else value
 
 
 def _is_secret(name: str) -> bool:

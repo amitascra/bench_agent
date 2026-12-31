@@ -7,6 +7,7 @@ import re
 import shutil
 import string
 import tempfile
+import time
 import traceback
 from contextlib import suppress
 from datetime import datetime, timedelta
@@ -19,13 +20,22 @@ from textwrap import indent
 from typing import TYPE_CHECKING, TypedDict
 from urllib.parse import urlparse
 
+import filelock
 import requests
 
 from agent.app import App
 from agent.base import AgentException, Base
 from agent.exceptions import InvalidSiteConfigException, SiteNotExistsException
 from agent.job import job, step
-from agent.names import check_database_name, check_image, check_name, is_domain, is_host_and_port
+from agent.mariadb_client import password_env
+from agent.names import (
+    check_database_name,
+    check_image,
+    check_name,
+    check_password,
+    is_domain,
+    is_host_and_port,
+)
 from agent.site import Site
 from agent.utils import download_file, end_execution, get_execution_result, get_size
 
@@ -42,6 +52,12 @@ if TYPE_CHECKING:
         setup_requirements_python: bool
         rebuild_frontend: bool
         migrate_sites: bool
+
+
+# Longer than a rename waits for the jobs of its site
+RENAME_LOCK_TIMEOUT = 900
+# As long as bench needs to close a site
+CLOSING_SECONDS = 4
 
 
 class Bench(Base):
@@ -167,12 +183,13 @@ class Bench(Base):
                 traceback.print_exc()
         return analytics
 
-    def execute(self, command, input=None, non_zero_throw=True):
+    def execute(self, command, input=None, non_zero_throw=True, env=None):
         return super().execute(
             command,
             directory=self.directory,
             input=input,
             non_zero_throw=non_zero_throw,
+            env=env,
         )
 
     def docker_execute(self, command, input=None, subdir=None, non_zero_throw=True, as_root: bool = False):
@@ -195,14 +212,17 @@ class Bench(Base):
 
     @step("New Site")
     def bench_new_site(self, name, mariadb_root_password, admin_password):
+        # Without --admin-password bench asks for it and reads it from its input,
+        # up to version 15 a second time to compare
+        answers = f"{check_password(admin_password)}\n" * 2
         site_database, temp_user, temp_password = self.create_mariadb_user(name, mariadb_root_password)
         try:
             return self.docker_execute(
                 f"bench new-site --no-mariadb-socket "
                 f"--mariadb-root-username {temp_user} "
                 f"--mariadb-root-password {temp_password} "
-                f"--admin-password {quote(admin_password)} "
-                f"--db-name {quote(site_database)} {quote(name)}"
+                f"--db-name {quote(site_database)} {quote(name)}",
+                input=answers,
             )
         finally:
             self.drop_mariadb_user(name, mariadb_root_password, site_database)
@@ -231,22 +251,35 @@ class Bench(Base):
         new_name: str,
         create_user: dict | None = None,
         config: dict | None = None,
+        admin_password: str | None = None,
+        unused: bool = False,
     ):
-        site = get_site_from_name(site, new_name, self)
-        site.enable_maintenance_mode()
-        site.wait_till_ready()
-        if config:
-            if site.config.get("host_name") == f"https://{site.name}":
-                config.update({"host_name": f"https://{new_name}"})
-            site.update_config(config)
-        else:
-            if site.config.get("host_name") == f"https://{site.name}":
-                site.update_config({"host_name": f"https://{new_name}"})
-        site.rename(new_name)
-        self.setup_nginx()
-        self.server.reload_nginx()
-        site.disable_maintenance_mode()
-        site.enable_scheduler()
+        """Give a site another name.
+
+        admin_password: the Administrator gets this password, before the site has its new name.
+        unused: nobody has the site yet, so it is not closed for the change.
+        """
+        # One rename of a site at a time, with its password: the next one then
+        # finds the site gone. In the bench's folder, which the container has not.
+        lock = os.path.join(self.directory, f".rename-{hashlib.sha1(site.encode()).hexdigest()}.lock")
+        with filelock.FileLock(lock, timeout=RENAME_LOCK_TIMEOUT):
+            self._rename_site(site, new_name, create_user, config, admin_password, unused)
+
+    def _rename_site(self, site, new_name, create_user, config, admin_password, unused):
+        site = self._site_to_rename(site, new_name, only_as_asked=admin_password is not None or unused)
+        if site.name == new_name:
+            # The same request ran before. It may have been stopped after the rename,
+            # so the site is not closed again, only opened.
+            self._open_renamed_site(site)
+            return
+        was_open = not site.config.get("maintenance_mode")
+        try:
+            self._change_name(site, new_name, config or {}, admin_password, unused)
+        except Exception as e:
+            if was_open and not unused:
+                with suppress(Exception):
+                    self._open_again(site, cut_off=not isinstance(e, AgentException))
+            raise
         if create_user and create_user.get("email"):
             site.create_user(
                 create_user.get("email"),
@@ -255,6 +288,47 @@ class Bench(Base):
                 create_user.get("password"),
             )
 
+    def _open_again(self, site: Site, cut_off: bool):
+        site.disable_maintenance_mode()
+        if not cut_off:
+            return
+        # The job was stopped or out of time. Then the command that closes the
+        # site can still be at work in the container, and come after this one.
+        time.sleep(CLOSING_SECONDS)
+        if site.config.get("maintenance_mode"):
+            site.disable_maintenance_mode()
+
+    def _change_name(self, site: Site, new_name, config, admin_password, unused):
+        if not unused:
+            site.enable_maintenance_mode()
+            site.wait_till_ready()
+        if admin_password is not None:
+            site.set_admin_password(admin_password)
+        if site.config.get("host_name") == f"https://{site.name}":
+            config.update({"host_name": f"https://{new_name}"})
+        if config:
+            site.update_config(config)
+        site.rename(new_name)
+        if unused:
+            self.setup_nginx()
+            self.server.reload_nginx()
+        else:
+            self._open_renamed_site(site)
+
+    def _open_renamed_site(self, site: Site):
+        self.setup_nginx()
+        self.server.reload_nginx()
+        site.disable_maintenance_mode()
+        site.enable_scheduler()
+
+    def _site_to_rename(self, name: str, new_name: str, only_as_asked: bool) -> Site:
+        # only_as_asked: a site that has the new name already is somebody's,
+        # and its password is not ours to change.
+        site = Site(name, self) if only_as_asked else get_site_from_name(name, new_name, self)
+        if site.name != new_name and os.path.lexists(os.path.join(self.sites_directory, new_name)):
+            raise FileExistsError(f"{new_name} exists already")
+        return site
+
     def get_database_name(self, site):
         site_directory = os.path.join(self.sites_directory, "sites", site)
         return "_" + hashlib.sha1(site_directory.encode()).hexdigest()[:16]
@@ -262,11 +336,11 @@ class Bench(Base):
     def get_random_string(self, length):
         return "".join(choices(string.ascii_letters + string.digits, k=length))
 
-    def _root_query_command(self, mariadb_root_password, query):
-        return (
-            f"mysql -h {quote(str(self.host))} -P {quote(str(self.db_port))} "
-            f"-uroot -p{quote(mariadb_root_password)} -e {quote(query)}"
-        )
+    def execute_as_mariadb_root(self, query, mariadb_root_password):
+        # The query can hold a password, so it goes through stdin; neither is in argv or job data
+        command = f"mysql -h {quote(str(self.host))} -P {quote(str(self.db_port))} -uroot"
+        with password_env(mariadb_root_password) as env:
+            return self.execute(command, input=query, env=env)
 
     def create_mariadb_user(self, site, mariadb_root_password, database=None):
         database = check_database_name(database or self.get_database_name(site))
@@ -281,8 +355,7 @@ class Bench(Base):
             "FLUSH PRIVILEGES",
         ]
         for query in queries:
-            command = self._root_query_command(mariadb_root_password, query)
-            self.execute(command)
+            self.execute_as_mariadb_root(query, mariadb_root_password)
         return database, user, password
 
     def drop_mariadb_user(self, site, mariadb_root_password, database=None):
@@ -294,8 +367,7 @@ class Bench(Base):
             "FLUSH PRIVILEGES",
         ]
         for query in queries:
-            command = self._root_query_command(mariadb_root_password, query)
-            self.execute(command)
+            self.execute_as_mariadb_root(query, mariadb_root_password)
 
     def fetch_monitor_data(self):
         lines = []
@@ -832,12 +904,12 @@ class Bench(Base):
             rq_port = self.bench_config.get("rq_port")
             rq_cache_port = self.bench_config.get("rq_cache_port")
 
+            # Redis serves this bench alone, so its ports are for this server
             if not rq_cache_port:
-                # [Auto Scaling] We need to expose this when we restart the container regardless
                 offset = 18000 - self.bench_config["web_port"]
                 rq_cache_port = 13000 + offset
 
-            rq_port_mapping = f"-p 0.0.0.0:{rq_port}:11000 "  # need to expose to secondary server
+            rq_port_mapping = f"-p 127.0.0.1:{rq_port}:11000 "
 
             bench_directory = "/home/frappe/frappe-bench"
             mounts = self.prepare_mounts_on_host(bench_directory)
@@ -849,7 +921,7 @@ class Bench(Base):
                 f"-p 127.0.0.1:{self.bench_config['web_port']}:8000 "
                 f"-p 127.0.0.1:{self.bench_config['socketio_port']}:9000 "
                 f"-p 127.0.0.1:{self.bench_config['codeserver_port']}:8088 "
-                f"-p 0.0.0.0:{rq_cache_port}:13000 "
+                f"-p 127.0.0.1:{rq_cache_port}:13000 "
                 f"{rq_port_mapping if rq_port else ''}"
                 f"-p {ssh_ip}:{ssh_port}:2200 "
                 f"-v {self.sites_directory}:{bench_directory}/sites "

@@ -10,9 +10,16 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from agent.base import Base
+from agent.base import AgentException, Base
 from agent.bench import Bench, _get_cors_origins, _get_domains
-from agent.names import InvalidNameException, check_database_name, check_image, check_name
+from agent.names import (
+    InvalidNameException,
+    InvalidPasswordException,
+    check_database_name,
+    check_image,
+    check_name,
+    check_site_name,
+)
 from agent.server import Server
 from agent.site import Site
 
@@ -111,7 +118,6 @@ class TestQuoting(CommandInjectionTestCase):
                 "uninstall app": lambda v=value: Site.uninstall_app.__wrapped__(site, v),
                 "user email": lambda v=value: Site.create_user.__wrapped__(site, v, "a", "b", "c"),
                 "user password": lambda v=value: Site.create_user.__wrapped__(site, "a@b.c", "a", "b", v),
-                "admin password": lambda v=value: Site.set_admin_password.__wrapped__(site, v),
                 "plan": lambda v=value: Site.update_plan.__wrapped__(site, v),
                 "table": lambda v=value: site.describe_database_table(v, [v]),
             }
@@ -121,7 +127,7 @@ class TestQuoting(CommandInjectionTestCase):
 
     def test_database_login_from_the_site_config_is_one_argument(self):
         for value in PAYLOADS:
-            for key in ("db_password", "db_user", "db_host"):
+            for key in ("db_user", "db_host"):
                 with self.subTest(key=key, value=value):
                     site = self._site(**{key: value})
                     self.check(site.get_database_free_size, value)
@@ -134,7 +140,6 @@ class TestQuoting(CommandInjectionTestCase):
                 "apps": lambda v=value: Bench.rebuild.__wrapped__(bench, ["frappe", v]),
                 "remote": lambda v=value: bench.set_git_remote("frappe", v, "inplace"),
                 "image": lambda v=value: Bench.commit_container_changes.__wrapped__(bench, v),
-                "root password": lambda v=value: bench.drop_mariadb_user("site.test", v, "fake_db"),
             }
             for name, call in calls.items():
                 with self.subTest(name=name, value=value), patch.object(Bench, "_update_config"):
@@ -179,6 +184,99 @@ class TestQuoting(CommandInjectionTestCase):
         self.assertNotIn("s3cret", command)
         self.assertEqual(stdin, "s3cret")
 
+    def test_database_passwords_reach_mysql_but_no_command(self):
+        """The real commands with a `mysql` that writes down what it was given"""
+        programs = os.path.join(self.root, "bin")
+        os.makedirs(programs)
+        log = os.path.join(self.root, "seen")
+        self._write(
+            os.path.join(programs, "mysql"),
+            "#!/bin/sh\nexec >> " + log + '\necho "argv: $*"\n'
+            'case "$*" in *-e*) ;; *) cat ;; esac\necho\ncat $HOME/.my.cnf\n',
+        )
+        os.chmod(os.path.join(programs, "mysql"), 0o700)
+        bench, site = self._bench(), self._site(db_password="it's $ite")
+        path = patch.dict(os.environ, {"PATH": f"{programs}:{os.environ['PATH']}"})
+        recorded = []
+        log_data = patch.object(Base, "log", new=lambda self: recorded.append(str(self.data)))
+        with path, log_data, patch.object(Base, "update_redis"):
+            _, _, limited_password = bench.create_mariadb_user("site.test", "r00t", "fake_db")
+            site.tables  # noqa: B018
+        with open(log) as f:
+            seen = f.read()
+        self.assertIn("CREATE OR REPLACE USER 'fake_db_limited'", seen)
+        self.assertIn('password="r00t"', seen)
+        self.assertIn('password="it\'s $ite"', seen)
+        argv = "".join(line for line in seen.splitlines() if line.startswith("argv: "))
+        for password in ("r00t", limited_password, "$ite"):
+            self.assertNotIn(password, argv)
+            self.assertNotIn(password, "".join(recorded))
+
+    def test_administrator_password_is_given_to_bench_as_its_input(self):
+        """bench asks for it, once for a site that is there and up to twice for a new one"""
+        site, bench = self._site(), self._bench()
+        for password in (
+            "plain",
+            "-dash",
+            "--logout-all-sessions",
+            'it\'s "$ite" `x`',
+            "  spaces ",
+            "pässwörd",
+        ):
+            calls = {
+                f"{password}\n": lambda p=password: Site.set_admin_password.__wrapped__(site, p),
+                f"{password}\n{password}\n": lambda p=password: Bench.bench_new_site.__wrapped__(
+                    bench, "new.test", "root", p
+                ),
+            }
+            for expected, call in calls.items():
+                given = []
+
+                def execute(_, command, input=None, given=given, **kwargs):
+                    given.append((command, input))
+                    return {"output": "", "returncode": 0}
+
+                with self.subTest(expected=expected), patch.object(Base, "execute", new=execute):
+                    call()
+                    ((command, stdin),) = [(c, i) for c, i in given if "docker exec" in c]
+                    self.assertEqual(stdin, expected)
+                    self.assertIn(" -i ", command)
+                    self.assertNotIn("--admin-password", command)
+                    self.assertNotIn(password, shlex.split(command))
+
+    def test_password_that_does_not_fit_in_one_line_is_refused_and_not_repeated(self):
+        site, bench = self._site(), self._bench()
+        for password in ("", "  ", None, 5, "s3cret\nx", "s3cret\rx", "s3cret\0", "s3cret\ud800"):
+            for call in (
+                lambda p=password: Site.set_admin_password.__wrapped__(site, p),
+                lambda p=password: Bench.bench_new_site.__wrapped__(bench, "new.test", "root", p),
+            ):
+                self.commands = []
+                with self.subTest(password=password), self._record():
+                    with self.assertRaises(InvalidPasswordException) as refused:
+                        call()
+                    self.assertNotIn("s3cret", str(refused.exception))
+                    self.assertEqual(self.commands, [])
+
+    def test_exit_code_is_known_when_the_output_ends_first(self):
+        base = Base()
+        base.directory = self.root
+        base.job = base.job_record = None
+        with patch.object(Base, "log"), patch.object(Base, "update_redis"), self.assertRaises(AgentException):
+            base.execute("exec >&- 2>&-; sleep 0.3; exit 3")
+
+    def test_redis_of_a_bench_is_not_open_to_the_network(self):
+        bench = self._bench()
+        bench.set_bench_config(
+            {**bench.bench_config, "socketio_port": 19000, "codeserver_port": 18088, "rq_port": 11001}
+        )
+        with self._record():
+            bench.start()
+        words = shlex.split(self.commands[-1])
+        published = [words[index + 1] for index, word in enumerate(words) if word == "-p"]
+        self.assertTrue(any(port.endswith(":13000") for port in published))
+        self.assertEqual([port for port in published if not port.startswith("127.0.0.1:")], [])
+
     def test_command_reads_its_input_to_the_end(self):
         base = Base()
         base.directory = self.root
@@ -197,6 +295,18 @@ class TestNames(CommandInjectionTestCase):
         for value in (*PAYLOADS, "", "-v", "a b", "a\n"):
             with self.subTest(image=value), self.assertRaises(InvalidNameException):
                 check_image(value)
+
+    def test_name_that_bench_reads_as_something_else_is_not_a_site(self):
+        for value in ("all", "ALL", "apps.txt", "assets", "common_site_config.json", *PAYLOADS):
+            with self.subTest(value=value), self.assertRaises(InvalidNameException):
+                check_site_name(value)
+        for value in ("all.test", "shop.example.com", "site1"):
+            self.assertEqual(check_site_name(value), value)
+        self._site()
+        shutil.copytree(
+            os.path.join(self.sites_directory, "site.test"), os.path.join(self.sites_directory, "all")
+        )
+        self.assertEqual(list(self._bench().sites), ["site.test"])
 
     def test_accepts_names_in_use(self):
         for value in ("bench-1", "bench-0a1b2c", "shop.example.com", "my_app", "erpnext"):
@@ -299,6 +409,89 @@ class TestRoutes(CommandInjectionTestCase):
         ):
             with self.subTest(path=path):
                 self.assertEqual(self._request("POST", path, data).json, {"job": 1})
+
+    def _bench_with_sites_in(self, directory):
+        bench = self.server.return_value.get_bench.return_value
+        bench.sites_directory = directory
+        bench.rename_site_job.return_value = 1
+        return bench
+
+    def test_rename_takes_the_password_and_says_the_site_is_unused(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            bench = self._bench_with_sites_in(directory)
+            data = {"new_name": "new.test", "admin_password": "fake", "unused": True}
+            answer = self._request("POST", "/benches/b1/sites/old.test/rename", data)
+        self.assertEqual(answer.json, {"job": 1})
+        bench.rename_site_job.assert_called_once_with(
+            "old.test", "new.test", None, None, admin_password="fake", unused=True
+        )
+
+    def test_rename_refuses_a_name_that_is_taken_and_a_name_that_is_not_plain(self):
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            bench = self._bench_with_sites_in(directory)
+            os.mkdir(os.path.join(directory, "taken.test"))
+            taken = self._request("POST", "/benches/b1/sites/old.test/rename", {"new_name": "taken.test"})
+            bad = self._request("POST", "/benches/b1/sites/old.test/rename", {"new_name": "x; touch y"})
+            folder = self._request("POST", "/benches/b1/sites/old.test/rename", {"new_name": ".."})
+        self.assertEqual(taken.status_code, 409)
+        self.assertEqual(bad.status_code, 400)
+        self.assertEqual(folder.status_code, 400)
+        bench.rename_site_job.assert_not_called()
+
+    def test_rename_refuses_wrong_input_before_a_job_is_made(self):
+        good = {"new_name": "new.test", "admin_password": "fake"}
+        with tempfile.TemporaryDirectory() as directory:
+            bench = self._bench_with_sites_in(directory)
+            for data in (
+                [],
+                "text",
+                {},
+                {"new_name": None},
+                {"new_name": 5},
+                {"new_name": "all"},
+                {"new_name": "apps.txt"},
+                {**good, "admin_password": ""},
+                {**good, "admin_password": "  "},
+                {**good, "admin_password": 12345678},
+                {**good, "admin_password": ["fake"]},
+                {**good, "admin_password": "s3cret\nx"},
+                {**good, "config": "text"},
+                {**good, "create_user": []},
+                {**good, "unused": "false"},
+            ):
+                with self.subTest(data=data):
+                    answer = self._request("POST", "/benches/b1/sites/old.test/rename", data)
+                    self.assertEqual(answer.status_code, 400)
+                    self.assertNotIn("s3cret", answer.text)
+            answer = self._request("POST", "/benches/b1/sites/all/rename", good)
+            self.assertEqual(answer.status_code, 400)
+            bench.rename_site_job.assert_not_called()
+            # null is the same as not there
+            data = {"new_name": "new.test", "admin_password": None, "config": None, "unused": None}
+            answer = self._request("POST", "/benches/b1/sites/old.test/rename", data)
+        self.assertEqual(answer.json, {"job": 1})
+
+    def test_new_site_refuses_the_name_all_and_a_password_that_is_empty(self):
+        site = {
+            "name": "s.test",
+            "config": {},
+            "apps": [],
+            "mariadb_root_password": "",
+            "admin_password": "x",
+        }
+        for data in ({**site, "name": "all"}, {**site, "admin_password": ""}):
+            with self.subTest(data=data):
+                self.assertEqual(self._request("POST", "/benches/b1/sites", data).status_code, 400)
+        self.server.return_value.get_bench.return_value.new_site.assert_not_called()
+        self.assertEqual(self._request("POST", "/benches/b1/sites", site).json, {"job": 1})
+
+    def test_features_name_the_rename(self):
+        self.assertIn("rename-site", self._request("GET", "/features").json["features"])
 
     def test_server_details_hide_the_secrets(self):
         config = self._request("GET", "/server").json

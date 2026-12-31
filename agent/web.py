@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from base64 import b64decode
 from functools import wraps
 
@@ -9,8 +10,15 @@ from flask import Flask, jsonify, request
 from passlib.hash import pbkdf2_sha256 as pbkdf2
 
 from agent.job import Job as AgentJob
-from agent.job import JobModel
-from agent.names import InvalidNameException, check_image, check_name
+from agent.job import JobModel, fail_if_killed
+from agent.names import (
+    InvalidNameException,
+    InvalidPasswordException,
+    check_image,
+    check_name,
+    check_password,
+    check_site_name,
+)
 from agent.redact import redact_secret_keys
 from agent.server import Server
 from agent.ssh import SSHProxy
@@ -31,8 +39,14 @@ SENSITIVE_CONFIG_KEYS = {
 }
 
 
+class InvalidRequestException(ValueError):
+    pass
+
+
 @application.errorhandler(InvalidNameException)
-def invalid_name(error):
+@application.errorhandler(InvalidPasswordException)
+@application.errorhandler(InvalidRequestException)
+def invalid_request(error):
     return jsonify({"message": str(error)}), 400
 
 
@@ -87,9 +101,12 @@ def validate_access_token():
 @application.before_request
 def validate_names():
     """Runs after the token check: every bench and site name in the address"""
-    for key in ("bench", "source", "site"):
-        if key in (request.view_args or {}):
-            check_name(request.view_args[key])
+    names = request.view_args or {}
+    for key in ("bench", "source"):
+        if key in names:
+            check_name(names[key])
+    if "site" in names:
+        check_site_name(names["site"])
 
 
 @application.route("/authentication", methods=["POST"])
@@ -209,6 +226,53 @@ def move_site_to_bench(source, site):
     return jsonify({"job": job})
 
 
+# What this agent can do that older ones cannot. The platform asks before it relies on one.
+FEATURES = ["rename-site"]
+
+
+@application.route("/features")
+def features():
+    return jsonify({"features": FEATURES})
+
+
+@application.route("/benches/<string:bench>/sites/<string:site>/rename", methods=["POST"])
+@validate_bench_and_site
+def rename_site(bench, site):
+    """
+    POST /benches/bench-1/sites/old.frappe.cloud/rename
+    {
+        "new_name": "new.frappe.cloud",
+        "admin_password": "admin",
+        "unused": true,
+        "config": {"monitor": 1},
+        "create_user": {"email": "...", "first_name": "...", "last_name": "...", "password": "..."}
+    }
+
+    Only new_name is required. unused: nobody has the site yet, so it stays open.
+    """
+    data = request.json
+    if not isinstance(data, dict):
+        raise InvalidRequestException("The request has to be an object")
+    new_name = check_site_name(data.get("new_name"))
+    if data.get("admin_password") is not None:
+        check_password(data["admin_password"])
+    for key, kind in (("config", dict), ("create_user", dict), ("unused", bool)):
+        if not isinstance(data.get(key), (kind, type(None))):
+            raise InvalidRequestException(f"{key} has to be of type {kind.__name__}")
+    bench_obj = Server().get_bench(bench)
+    if os.path.lexists(os.path.join(bench_obj.sites_directory, new_name)):
+        return jsonify({"message": f"{new_name} exists already"}), 409
+    job = bench_obj.rename_site_job(
+        site,
+        new_name,
+        data.get("create_user"),
+        data.get("config"),
+        admin_password=data.get("admin_password"),
+        unused=bool(data.get("unused")),
+    )
+    return jsonify({"job": job})
+
+
 @application.route("/benches/<string:bench>/sites", methods=["POST"])
 @validate_bench
 def new_site(bench):
@@ -224,8 +288,10 @@ def new_site(bench):
     }
     """
     data = request.json
-    for name in (data["name"], *data["apps"]):
-        check_name(name)
+    check_site_name(data["name"])
+    for app in data["apps"]:
+        check_name(app)
+    check_password(data["admin_password"])
     job = (
         Server()
         .get_bench(bench)
@@ -258,6 +324,8 @@ def _job_to_dict(model):
                 "name": step.name,
                 "status": step.status,
                 "data": step.data,
+                # In seconds; None while it runs
+                "duration": (step.end - step.start).total_seconds() if step.end else None,
             }
             for step in model.steps
         ],
@@ -267,7 +335,7 @@ def _job_to_dict(model):
 @application.route("/jobs")
 def jobs():
     query = JobModel.select().order_by(JobModel.id.desc()).limit(100)
-    data = [_job_to_dict(model) for model in query]
+    data = [_job_to_dict(fail_if_killed(model)) for model in query]
     return jsonify(json.loads(json.dumps(data, default=str)))
 
 
@@ -277,14 +345,14 @@ def job(id):
         model = JobModel.get(JobModel.id == id)
     except JobModel.DoesNotExist:
         return jsonify({"message": "Job not found"}), 404
-    return jsonify(json.loads(json.dumps(_job_to_dict(model), default=str)))
+    return jsonify(json.loads(json.dumps(_job_to_dict(fail_if_killed(model)), default=str)))
 
 
 @application.route("/jobs/<string:ids>")
 def jobs_by_ids(ids):
     job_ids = [int(id) for id in ids.split(",")]
     query = JobModel.select().where(JobModel.id.in_(job_ids))
-    data = [_job_to_dict(model) for model in query]
+    data = [_job_to_dict(fail_if_killed(model)) for model in query]
     return jsonify(json.loads(json.dumps(data, default=str)))
 
 
