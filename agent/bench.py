@@ -7,6 +7,7 @@ import re
 import shutil
 import string
 import tempfile
+import time
 import traceback
 from contextlib import suppress
 from datetime import datetime, timedelta
@@ -55,6 +56,8 @@ if TYPE_CHECKING:
 
 # Longer than a rename waits for the jobs of its site
 RENAME_LOCK_TIMEOUT = 900
+# As long as bench needs to close a site
+CLOSING_SECONDS = 4
 
 
 class Bench(Base):
@@ -272,10 +275,10 @@ class Bench(Base):
         was_open = not site.config.get("maintenance_mode")
         try:
             self._change_name(site, new_name, config or {}, admin_password, unused)
-        except Exception:
+        except Exception as e:
             if was_open and not unused:
                 with suppress(Exception):
-                    site.disable_maintenance_mode()
+                    self._open_again(site, cut_off=not isinstance(e, AgentException))
             raise
         if create_user and create_user.get("email"):
             site.create_user(
@@ -284,6 +287,16 @@ class Bench(Base):
                 create_user.get("last_name"),
                 create_user.get("password"),
             )
+
+    def _open_again(self, site: Site, cut_off: bool):
+        site.disable_maintenance_mode()
+        if not cut_off:
+            return
+        # The job was stopped or out of time. Then the command that closes the
+        # site can still be at work in the container, and come after this one.
+        time.sleep(CLOSING_SECONDS)
+        if site.config.get("maintenance_mode"):
+            site.disable_maintenance_mode()
 
     def _change_name(self, site: Site, new_name, config, admin_password, unused):
         if not unused:

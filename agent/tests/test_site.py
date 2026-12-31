@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from agent.base import AgentException
 from agent.bench import Bench, _get_cors_origins, _normalize_cors_origins
+from agent.job import JobStopped
 from agent.server import Server
 from agent.site import Site
 
@@ -131,7 +132,7 @@ class TestSite(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.sites_directory, "old-site-name")))
         self.assertEqual(site.name, "old-site-name")
 
-    def _rename_job(self, bench, *args, done=None, fail_at=None, **kwargs):
+    def _rename_job(self, bench, *args, done=None, fail_at=None, error=None, **kwargs):
         """The job without its queue, and what it did, in order."""
         done = [] if done is None else done
 
@@ -139,7 +140,7 @@ class TestSite(unittest.TestCase):
             def step(*a, **k):
                 done.append(name)
                 if name == fail_at:
-                    raise AgentException({"output": f"{name} failed"})
+                    raise error or AgentException({"output": f"{name} failed"})
 
             return step
 
@@ -218,6 +219,27 @@ class TestSite(unittest.TestCase):
                     )
                 self.assertEqual(failed.exception.data["output"], f"{step} failed")
                 self.assertEqual(done[-1], "open")
+
+    def test_site_is_opened_again_when_its_rename_is_stopped(self):
+        # The command that closes the site can come after the one that opens it
+        for closes_late, opened in ((False, 1), (True, 2)):
+            with self.subTest(closes_late=closes_late):
+                bench = self._get_test_bench()
+                name = f"stopped-{opened}.test"
+                self._create_test_site(name)
+                self._make_site_config(name)
+
+                def late(_, name=name, closes_late=closes_late):
+                    if closes_late:
+                        config = '{"db_name": "a", "db_password": "b", "maintenance_mode": 1}'
+                        self._make_site_config(name, config)
+
+                done = []
+                with patch("agent.bench.time.sleep", late), self.assertRaises(JobStopped):
+                    self._rename_job(
+                        bench, name, f"new-{name}", done=done, fail_at="wait", error=JobStopped("stopped")
+                    )
+                self.assertEqual(done, ["close", "wait"] + ["open"] * opened)
 
     def test_site_that_was_closed_before_stays_closed_when_its_rename_fails(self):
         bench = self._get_test_bench()
