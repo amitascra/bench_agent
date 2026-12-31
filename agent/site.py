@@ -580,7 +580,7 @@ class Site(Base):
                 data["tries"].append(output)
                 is_ready = True
                 break
-            except Exception as e:
+            except AgentException as e:
                 data["tries"].append(e.data)
                 time.sleep(1)
 

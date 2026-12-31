@@ -16,6 +16,7 @@ import redis
 
 from agent.exceptions import AgentException
 from agent.job import connection
+from agent.processes import end_command
 from agent.redact import redact_command, redact_text
 from agent.utils import get_execution_result
 
@@ -58,6 +59,7 @@ class Base:
         self.data = get_execution_result(redact_command(command), directory, start)
         self.log()
         output = ""
+        returncode = None
         try:
             output, returncode = self.run_subprocess(
                 command,
@@ -77,6 +79,11 @@ class Base:
                 }
             )
             raise AgentException(self.data) from e
+        except Exception:
+            # Out of time or stopped: there is no exit code
+            output = self.data.get("output", "")
+            self.data.update({"status": "Failure"})
+            raise
         else:
             self.data.update({"status": "Success"})
         finally:
@@ -94,7 +101,7 @@ class Base:
 
     def run_subprocess(self, command, directory, input, executable, non_zero_throw=True, env=None):
         # Start a child process and start reading output immediately
-        with subprocess.Popen(
+        process = subprocess.Popen(
             command,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -103,17 +110,23 @@ class Base:
             shell=True,
             executable=executable,
             env={**os.environ, **env} if env else None,
-        ) as process:
+        )
+        try:
             if input:
                 process._stdin_write(input.encode())
 
             output = self.parse_output(process)
             # The output can end before the process does, and poll() then has no exit code
             returncode = process.wait()
-            # This is equivalent of check=True
-            # Raise an exception if the process returns a non-zero return code
-            if non_zero_throw and returncode:
-                raise subprocess.CalledProcessError(returncode, command, output=output)
+        except BaseException:
+            # Out of time or stopped. Nothing may go on after its job is over.
+            end_command(process)
+            raise
+        process.stdout.close()
+        # This is equivalent of check=True
+        # Raise an exception if the process returns a non-zero return code
+        if non_zero_throw and returncode:
+            raise subprocess.CalledProcessError(returncode, command, output=output)
         return output, returncode
 
     def parse_output(self, process) -> str:

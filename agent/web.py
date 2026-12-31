@@ -10,7 +10,7 @@ from flask import Flask, jsonify, request
 from passlib.hash import pbkdf2_sha256 as pbkdf2
 
 from agent.job import Job as AgentJob
-from agent.job import JobModel
+from agent.job import JobModel, fail_if_killed
 from agent.names import (
     InvalidNameException,
     InvalidPasswordException,
@@ -335,7 +335,7 @@ def _job_to_dict(model):
 @application.route("/jobs")
 def jobs():
     query = JobModel.select().order_by(JobModel.id.desc()).limit(100)
-    data = [_job_to_dict(model) for model in query]
+    data = [_job_to_dict(fail_if_killed(model)) for model in query]
     return jsonify(json.loads(json.dumps(data, default=str)))
 
 
@@ -345,14 +345,14 @@ def job(id):
         model = JobModel.get(JobModel.id == id)
     except JobModel.DoesNotExist:
         return jsonify({"message": "Job not found"}), 404
-    return jsonify(json.loads(json.dumps(_job_to_dict(model), default=str)))
+    return jsonify(json.loads(json.dumps(_job_to_dict(fail_if_killed(model)), default=str)))
 
 
 @application.route("/jobs/<string:ids>")
 def jobs_by_ids(ids):
     job_ids = [int(id) for id in ids.split(",")]
     query = JobModel.select().where(JobModel.id.in_(job_ids))
-    data = [_job_to_dict(model) for model in query]
+    data = [_job_to_dict(fail_if_killed(model)) for model in query]
     return jsonify(json.loads(json.dumps(data, default=str)))
 
 
